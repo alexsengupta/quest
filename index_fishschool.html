@@ -925,7 +925,7 @@ const PRESETS = {
             text: 'Selfish herd: alarmed fish move closer to their neighbours instead of fleeing, and dart only when a predator is very close. Four predators herd one school from all sides and take turns to lunge. The school packs into a tight, churning group; unlike real bait balls it keeps moving rather than milling in place.' }
 };
 const SIM = { model: null, preset: 'school', acc: 0, stepMs: 0, fps: 72, mode: 'ocean', panel: true, hands: [],
-              start: { layout: 'random', heading: 'random' }, info: null };
+              start: { layout: 'random', heading: 'still' }, info: null };
 const MAXN = 1000;
 
 // 2D tank: same settings and presets as the original 2D app (world units; 8 units = one body length)
@@ -944,7 +944,7 @@ const PRESETS2 = {
               text: 'The balanced school plus two predators (orange). Watch the school split around a predator and then reform.' }
 };
 const TANK = { W: 600, H: 360, w: 3.0, d: 1.8 };   // model world (units) and table top (metres); edges wrap
-const SIM2 = { model: null, preset: 'balanced', acc: 0, start: { layout: 'random', heading: 'random' }, px: new Float32Array(1024), py: new Float32Array(1024),
+const SIM2 = { model: null, preset: 'balanced', acc: 0, start: { layout: 'random', heading: 'still' }, px: new Float32Array(1024), py: new Float32Array(1024),
                tour: { step: 0, model: null, playing: false, playLeft: 0, cx: 500, cy: 500, drag: -1 } };
 
 function applyPreset(key) {
@@ -1009,7 +1009,9 @@ function drawInfo(c, key, x, y, w, h) {
 
 function startModel2() {
   const m = new Flat.Model(TANK.W, TANK.H, P2);
-  m.setCount(P2.n); m.setPredators(P2.preds); m.scatter();
+  m.setCount(P2.n); m.setPredators(P2.preds);
+  arrange2(m, SIM2.start.layout, SIM2.start.heading);   // opens paused at the start, like the 2D app
+  P2.paused = true;
   SIM2.model = m;
 }
 
@@ -1168,6 +1170,8 @@ function toStage(obj, out) {      // world position of obj, in the coordinates o
 AFRAME.registerComponent('sim-runner', {
   init: function () {
     applyPreset('school'); startModel();
+    SIM.model.arrange(SIM.start.layout, SIM.start.heading);   // fish start at rest, paused, until you press Start
+    P.paused = true;
     SIM.stage = document.querySelector('#stage').object3D;
     this.cam = new THREE.Vector3();
   },
@@ -1403,6 +1407,7 @@ AFRAME.registerComponent('info-display', {
     c.fillStyle = '#b9c7da'; c.font = `26px ${FONT}`;
     c.fillText('Squeeze a grip button: your hand scares the fish. Predators are orange.', 40, y); y += 38;
     c.fillText('B or Y hides this panel. Walk into the school: fish avoid you.', 40, y); y += 38;
+    if (P.paused && m.t === 0) { c.fillStyle = COL.P; c.font = `600 27px ${FONT}`; c.fillText('Paused at the starting positions: press ▶ Start.', 40, y); y += 38; }
     c.fillStyle = COL.muted; c.font = `22px ${FONT}`;
     c.fillText(`${m.n} fish · model step ${SIM.stepMs.toFixed(1)} ms · ${SIM.fps.toFixed(0)} frames/s`, 40, H - 30);
     if (SIM.info && SIM.info !== 'P2') drawInfo(c, SIM.info, 24, 664, 976, 512);
@@ -1592,17 +1597,17 @@ const BUTTONS = {
     const p = toStage(cam, new THREE.Vector3()).add(dir.multiplyScalar(2.5));
     SIM.model.scare(p.x, p.y, p.z);
   }],
-  pause:   [() => P.paused ? '▶  Resume' : '❚❚  Pause', () => { P.paused = !P.paused; }, () => P.paused],
+  pause:   [() => P.paused ? (SIM.model.t === 0 ? '▶  Start' : '▶  Resume') : '❚❚  Pause', () => { P.paused = !P.paused; }, () => P.paused],
   lay3:    [() => 'Start: ' + LAYOUTS[SIM.start.layout], () => { SIM.start.layout = cycle(LAYOUTS, SIM.start.layout); }],
   head3:   [() => 'Heading: ' + HEADINGS[SIM.start.heading], () => { SIM.start.heading = cycle(HEADINGS, SIM.start.heading); }],
-  restart3:['↺  Restart', () => { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; }],
+  restart3:['↺  Restart', () => { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; P.paused = true; }],
   hide:    ['Hide panel', () => { SIM.panel = false; }],
   toTank:  ['2D tank  ▶', () => setMode('tank')],
   // tank view
-  pause2:  [() => P2.paused ? '▶  Resume' : '❚❚  Pause', () => { P2.paused = !P2.paused; }, () => P2.paused],
+  pause2:  [() => P2.paused ? (SIM2.model.t === 0 ? '▶  Start' : '▶  Resume') : '❚❚  Pause', () => { P2.paused = !P2.paused; }, () => P2.paused],
   lay2:    [() => 'Start: ' + LAYOUTS[SIM2.start.layout], () => { SIM2.start.layout = cycle(LAYOUTS, SIM2.start.layout); }],
   head2:   [() => 'Heading: ' + HEADINGS[SIM2.start.heading], () => { SIM2.start.heading = cycle(HEADINGS, SIM2.start.heading); }],
-  restart2:['↺  Restart', () => { arrange2(SIM2.model, SIM2.start.layout, SIM2.start.heading); SIM2.acc = 0; }],
+  restart2:['↺  Restart', () => { arrange2(SIM2.model, SIM2.start.layout, SIM2.start.heading); SIM2.acc = 0; P2.paused = true; }],
   explain: ['Explain the rules', () => { setMode('tour'); tourGo(0, true); }],
   toOcean: ['◀  3D ocean', () => setMode('ocean')],
   // tour
@@ -1628,7 +1633,7 @@ AFRAME.registerComponent('ui-button', {
       const a = this.data.action;
       if (a.startsWith('p3:')) {             // ocean preset
         const k = a.slice(3); applyPreset(k);
-        if (k === 'mill') { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; }
+        if (k === 'mill') { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; P.paused = true; }
         return;
       }
       if (a.startsWith('p2:')) { applyPreset2(a.slice(3)); return; }   // tank preset
@@ -2199,6 +2204,7 @@ AFRAME.registerComponent('tank-info', {
     let y = 820;
     if (m.preds.length) { c.fillStyle = COL.pred; c.font = `600 30px ${FONT}`; c.fillText(`Fish caught: ${m.catches}`, 40, y); y += 50; }
     c.fillStyle = '#b9c7da'; c.font = `26px ${FONT}`;
+    if (P2.paused && m.t === 0) { c.fillStyle = COL.P; c.font = `600 27px ${FONT}`; c.fillText('Paused at the starting positions: press ▶ Start.', 40, y); y += 44; c.fillStyle = '#b9c7da'; c.font = `26px ${FONT}`; }
     ['Point at the tank and pull the trigger to startle the fish,', 'or squeeze a grip with your hand over the water.',
      'The edges wrap around: there are no walls.', 'Explain the rules opens a step-by-step tour.'].forEach(s => { c.fillText(s, 40, y); y += 38; });
     this.c.tex.needsUpdate = true;
