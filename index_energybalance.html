@@ -902,11 +902,12 @@ function holdLook(cursorEl, onUp) {
 // ---------- Grab and move: a handle bar on panels, or the planet itself ----------
 function copyPose(fromSel, toSel) {
   const a = document.querySelector(fromSel).object3D, b = document.querySelector(toSel).object3D;
-  b.position.copy(a.position); b.rotation.y = a.rotation.y;
+  b.position.copy(a.position); b.rotation.order = a.rotation.order; b.rotation.x = a.rotation.x; b.rotation.y = a.rotation.y;
 }
 
 AFRAME.registerComponent('grab-move', {
-  schema: { target: { type: 'selector' }, label: { type: 'string', default: '' }, width: { type: 'number', default: 0.6 } },
+  schema: { target: { type: 'selector' }, label: { type: 'string', default: '' }, width: { type: 'number', default: 0.6 },
+            tilt: { type: 'boolean', default: true } },   // tilt: panels turn and tilt to face you; false for objects such as the planet or tank
   init: function () {
     if (this.data.label) {
       this.c = makeCanvasPlane(this.data.width, 768, 80);
@@ -915,9 +916,10 @@ AFRAME.registerComponent('grab-move', {
     }
     this.hover = false; this.dragging = false; this.drawn = '';
     this.offset = new THREE.Vector3(); this.tmp = new THREE.Vector3(); this.cam = new THREE.Vector3();
+    if (this.data.tilt) this.data.target.object3D.rotation.order = 'YXZ';   // turn first, then tilt
     const t = this.data.target.object3D;
-    this.home = { p: t.position.clone(), y: t.rotation.y };
-    this.el.sceneEl.addEventListener('reset-poses', () => { t.position.copy(this.home.p); t.rotation.y = this.home.y; });
+    this.home = { p: t.position.clone(), x: t.rotation.x, y: t.rotation.y };
+    this.el.sceneEl.addEventListener('reset-poses', () => { t.position.copy(this.home.p); t.rotation.y = this.home.y; if (this.data.tilt) t.rotation.x = this.home.x; });
     this.el.addEventListener('mouseenter', () => { this.hover = true; });
     this.el.addEventListener('mouseleave', () => { this.hover = false; });
     this.el.addEventListener('mousedown', (e) => {
@@ -937,7 +939,10 @@ AFRAME.registerComponent('grab-move', {
       const tg = this.data.target.object3D, parent = tg.parent;
       const target = parent.worldToLocal(this.tmp.copy(ray.direction).multiplyScalar(this.dist).add(ray.origin));
       this.el.sceneEl.camera.getWorldPosition(this.cam); parent.worldToLocal(this.cam);
-      tg.rotation.y = Math.atan2(this.cam.x - target.x, this.cam.z - target.z);   // keep facing the viewer
+      // keep facing the viewer: turn towards you, and (for panels) tilt so the face points at your eyes
+      const dx = this.cam.x - target.x, dz = this.cam.z - target.z;
+      if (this.data.tilt) tg.rotation.set(-clamp(Math.atan2(this.cam.y - target.y, Math.hypot(dx, dz)), -1.3, 1.3), Math.atan2(dx, dz), 0);
+      else tg.rotation.y = Math.atan2(dx, dz);
       tg.position.copy(target);
       tg.updateMatrix();
       tg.position.sub(this.offset.clone().multiply(tg.scale).applyQuaternion(tg.quaternion));
@@ -1230,7 +1235,7 @@ AFRAME.registerComponent('ui-button', {
 
         <!-- The planet system: point at the Earth and hold the trigger to move all of it -->
         <a-entity id="system" position="0 1.85 -2.6">
-          <a-entity planet-system grab-move="target: #system"></a-entity>
+          <a-entity planet-system grab-move="target: #system; tilt: false"></a-entity>
 
           <a-entity world-label="text: Sunlight is intercepted by a disc of area πR²; color: #ffe066; width: 1.3"
                     position="-1.45 0.65 0"></a-entity>
