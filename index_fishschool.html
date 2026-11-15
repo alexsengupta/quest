@@ -118,6 +118,41 @@ Model.prototype.scatter = function () {
   this.catches = 0; this.hist = []; this.histT = -1; this.scares = []; this.herdC = null;
 };
 
+// Start again from a chosen initial condition.
+//   layout:  'random'  - scattered at random through the ocean (none right next to you)
+//            'grid'    - a regular lattice filling the ocean around you, in four layers
+//            'cluster' - one tight ball of fish 5 m in front of you
+//   heading: 'random'  - each fish swims off in its own direction at cruising speed
+//            'aligned' - all swimming the same way
+//            'still'   - fish start (almost) at rest, facing random ways, and speed up from there
+Model.prototype.arrange = function (layout, heading) {
+  this.scatter();
+  const n = this.n, V = this.viewer, L = FIX.L, v0 = FIX.v0;
+  if (layout === 'grid') {
+    const ny = 4, side = Math.ceil(Math.sqrt(n / ny * 1.15)) + 1, sp = L / side, pts = [];   // extra columns replace points near you
+    for (let a = 0; a < side; a++) for (let b = 0; b < side; b++) for (let c = 0; c < ny; c++) {
+      const dx = -L / 2 + (a + 0.5) * sp, dz = -L / 2 + (b + 0.5) * sp;
+      if (Math.hypot(dx, dz) < 2) continue;
+      pts.push([V.x + dx, FIX.yLo + (c + 0.5) * (FIX.yHi - FIX.yLo) / ny, V.z + dz, Math.hypot(dx, dz)]);
+    }
+    pts.sort((p, q) => p[3] - q[3]);          // keep the lattice points nearest to you
+    for (let i = 0; i < n; i++) { const q = pts[i % pts.length]; this.x[i] = q[0]; this.y[i] = q[1]; this.z[i] = q[2]; }
+  } else if (layout === 'cluster') {
+    const r = 0.32 * Math.cbrt(n), cy = (FIX.yLo + FIX.yHi) / 2;   // about 0.5 m between neighbours
+    for (let i = 0; i < n; i++) {
+      let x, y, z; do { x = 2 * Math.random() - 1; y = 2 * Math.random() - 1; z = 2 * Math.random() - 1; } while (x * x + y * y + z * z > 1);
+      this.x[i] = V.x + x * r; this.y[i] = clamp(cy + y * r * 0.6, 0.3, 6); this.z[i] = V.z - 5 + z * r;
+    }
+  }
+  const a0 = Math.random() * Math.PI * 2;
+  for (let i = 0; i < n; i++) {
+    const a = heading === 'aligned' ? a0 : Math.random() * Math.PI * 2, sp = heading === 'still' ? 0.03 * v0 : v0;
+    this.vx[i] = Math.cos(a) * sp; this.vy[i] = 0; this.vz[i] = Math.sin(a) * sp;
+    this.px[i] = this.x[i]; this.py[i] = this.y[i]; this.pz[i] = this.z[i];
+  }
+};
+function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+
 Model.prototype.scare = function (x, y, z) { this.scares.push({ x, y, z, life: 1.3 }); };
 
 // Keep every fish inside the square of side L centred on the viewer (horizontal wrap)
@@ -317,9 +352,12 @@ Model.prototype.step = function () {
   }
 };
 
-// Order parameters (Couzin et al. 2002) for the largest school:
-//   polarisation P = |mean heading|; milling M = |mean of (r_hat x v_hat)| about the school's centre.
-// A school is a set of fish joined by links shorter than LINK (4 body lengths), found with union-find.
+// Order parameters (Couzin et al. 2002):
+//   polarisation P = |mean heading|; milling M = |mean of (r_hat x v_hat)| about a school's own centre.
+// A school is a set of fish joined by chains of links shorter than LINK (4 body lengths), found with union-find.
+// P and M are computed for every school of 10 or more fish and averaged, weighted by school size, so a school
+// splitting or merging changes them gradually (using only the largest school made them jump whenever the
+// largest school changed identity). Neighbour alignment is averaged over every fish that sees a neighbour.
 const LINK = 0.8;
 Model.prototype._find = function (i) { const pa = this._par; while (pa[i] !== i) { pa[i] = pa[pa[i]]; i = pa[i]; } return i; };
 Model.prototype.order = function () {
@@ -353,34 +391,46 @@ Model.prototype.order = function () {
     if (sz[i] > sz[best] || pa[best] !== best) best = i;
   }
   this.groups = groups; this.main = sz[best]; this.alone = alone;
-  // positions relative to one member (minimum image), then centre, heading and rotation
-  const mem = this._mem; let k = 0;
-  for (let i = 0; i < n; i++) if (this._find(i) === best) mem[k++] = i;
-  const ref = mem[0];
-  let cx = 0, cy = 0, cz = 0;
-  for (let q = 0; q < k; q++) { const i = mem[q]; cx += this.wrapD(this.x[i] - this.x[ref]); cy += this.y[i]; cz += this.wrapD(this.z[i] - this.z[ref]); }
-  cx /= k; cy /= k; cz /= k;
-  let hx = 0, hy = 0, hz = 0, mx = 0, my = 0, mz = 0, Lc = 0;
-  for (let q = 0; q < k; q++) {
-    const i = mem[q];
+  // Per-school sums, indexed by each school's root fish. Positions are taken relative to one member
+  // of the school (minimum image), so schools straddling the wrap-around seam are handled.
+  if (!this._acc || this._acc.length < this.cap * 10) { this._acc = new Float64Array(this.cap * 10); this._ref = new Int32Array(this.cap); }
+  const A = this._acc, ref = this._ref, root = this._mem;
+  A.fill(0, 0, n * 10); ref.fill(-1, 0, n);
+  for (let i = 0; i < n; i++) {
+    const r = this._find(i); root[i] = r;
+    if (ref[r] < 0) ref[r] = i;
+    const o = r * 10, f = ref[r];
+    A[o] += this.wrapD(this.x[i] - this.x[f]); A[o + 1] += this.y[i]; A[o + 2] += this.wrapD(this.z[i] - this.z[f]);
+    const s = Math.sqrt(this.vx[i] ** 2 + this.vy[i] ** 2 + this.vz[i] ** 2) || 1;
+    A[o + 3] += this.vx[i] / s; A[o + 4] += this.vy[i] / s; A[o + 5] += this.vz[i] / s;
+  }
+  for (let i = 0; i < n; i++) {
+    const r = root[i], k = sz[r]; if (k < 10) continue;
+    const o = r * 10, f = ref[r];
+    const rx = this.wrapD(this.x[i] - this.x[f]) - A[o] / k, ry = this.y[i] - A[o + 1] / k, rz = this.wrapD(this.z[i] - this.z[f]) - A[o + 2] / k;
+    const rr = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
     const s = Math.sqrt(this.vx[i] ** 2 + this.vy[i] ** 2 + this.vz[i] ** 2) || 1;
     const ux = this.vx[i] / s, uy = this.vy[i] / s, uz = this.vz[i] / s;
-    hx += ux; hy += uy; hz += uz;
-    const rx = this.wrapD(this.x[i] - this.x[ref]) - cx, ry = this.y[i] - cy, rz = this.wrapD(this.z[i] - this.z[ref]) - cz;
-    const r = Math.sqrt(rx * rx + ry * ry + rz * rz) || 1;
-    mx += (ry * uz - rz * uy) / r; my += (rz * ux - rx * uz) / r; mz += (rx * uy - ry * ux) / r;
-    Lc += this.loc[i];
+    A[o + 6] += (ry * uz - rz * uy) / rr; A[o + 7] += (rz * ux - rx * uz) / rr; A[o + 8] += (rx * uy - ry * ux) / rr;
+    A[o + 9] += rr * rr;
   }
-  this.polar = Math.sqrt(hx * hx + hy * hy + hz * hz) / k;
-  this.mill = Math.sqrt(mx * mx + my * my + mz * mz) / k;
-  this.local = Lc / k;
-  let r2 = 0;
-  for (let q = 0; q < k; q++) {
-    const i = mem[q], rx = this.wrapD(this.x[i] - this.x[ref]) - cx, ry = this.y[i] - cy, rz = this.wrapD(this.z[i] - this.z[ref]) - cz;
-    r2 += rx * rx + ry * ry + rz * rz;
+  let wP = 0, wM = 0, W = 0;
+  for (let r = 0; r < n; r++) if (pa[r] === r && sz[r] >= 10) {
+    const o = r * 10, k = sz[r];
+    wP += Math.sqrt(A[o + 3] ** 2 + A[o + 4] ** 2 + A[o + 5] ** 2);       // = k * P_school
+    wM += Math.sqrt(A[o + 6] ** 2 + A[o + 7] ** 2 + A[o + 8] ** 2);       // = k * M_school
+    W += k;
   }
-  this.radius = Math.sqrt(r2 / k);          // radius of gyration of the largest school (m)
-  this.centre = [this.x[ref] + cx, cy, this.z[ref] + cz];
+  this.polar = W ? wP / W : 0; this.mill = W ? wM / W : 0; this.inSchools = W;
+  let Lc = 0, nl = 0;
+  for (let i = 0; i < n; i++) if (this.nb[i] > 0) { Lc += this.loc[i]; nl++; }
+  this.local = nl ? Lc / nl : 0;
+  // the largest school: its own P and M, size and centre (used by the herding predators and the readout)
+  const ob = best * 10, kb = sz[best], fb = ref[best];
+  this.polarMain = Math.sqrt(A[ob + 3] ** 2 + A[ob + 4] ** 2 + A[ob + 5] ** 2) / kb;
+  this.millMain = kb >= 10 ? Math.sqrt(A[ob + 6] ** 2 + A[ob + 7] ** 2 + A[ob + 8] ** 2) / kb : 0;
+  this.radius = kb >= 10 ? Math.sqrt(A[ob + 9] / kb) : 0;   // radius of gyration of the largest school (m)
+  this.centre = [this.x[fb] + A[ob] / kb, A[ob + 1] / kb, this.z[fb] + A[ob + 2] / kb];
 };
 
 Model.prototype._chooseTarget = function (pr) {
@@ -874,7 +924,8 @@ const PRESETS = {
   bait:   { sep: 1.5, ali: 1.0, coh: 1.2, R: 1.1, blind: 60, turnDeg: 115, preds: 4, herd: 1, herdPreds: 1, name: 'Bait ball',
             text: 'Selfish herd: alarmed fish move closer to their neighbours instead of fleeing, and dart only when a predator is very close. Four predators herd one school from all sides and take turns to lunge. The school packs into a tight, churning group; unlike real bait balls it keeps moving rather than milling in place.' }
 };
-const SIM = { model: null, preset: 'school', acc: 0, stepMs: 0, fps: 72, mode: 'ocean', panel: true, hands: [] };
+const SIM = { model: null, preset: 'school', acc: 0, stepMs: 0, fps: 72, mode: 'ocean', panel: true, hands: [],
+              start: { layout: 'random', heading: 'random' }, info: null };
 const MAXN = 1000;
 
 // 2D tank: same settings and presets as the original 2D app (world units; 8 units = one body length)
@@ -893,10 +944,9 @@ const PRESETS2 = {
               text: 'The balanced school plus two predators (orange). Watch the school split around a predator and then reform.' }
 };
 const TANK = { W: 600, H: 360, w: 3.0, d: 1.8 };   // model world (units) and table top (metres); edges wrap
-const SIM2 = { model: null, preset: 'balanced', acc: 0, px: new Float32Array(1024), py: new Float32Array(1024),
+const SIM2 = { model: null, preset: 'balanced', acc: 0, start: { layout: 'random', heading: 'random' }, px: new Float32Array(1024), py: new Float32Array(1024),
                tour: { step: 0, model: null, playing: false, playLeft: 0, cx: 500, cy: 500, drag: -1 } };
 
-function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
 function applyPreset(key) {
   const pr = PRESETS[key];
   ['sep', 'ali', 'coh', 'R', 'blind', 'turnDeg', 'preds'].forEach(k => { P[k] = pr[k]; });
@@ -915,6 +965,48 @@ function startModel() {
   m.hands = SIM.hands;
   SIM.model = m;
 }
+// Start the 2D tank again from a chosen initial condition (same options as the 3D ocean)
+function arrange2(m, layout, heading) {
+  m.scatter();
+  const n = m.n, W = m.W, H = m.H, v0 = Flat.FIX.cruise;
+  if (layout === 'grid') {
+    const cols = Math.ceil(Math.sqrt(n * W / H)), rows = Math.ceil(n / cols);
+    for (let i = 0; i < n; i++) { m.x[i] = (i % cols + 0.5) * W / cols; m.y[i] = (Math.floor(i / cols) + 0.5) * H / rows; }
+  } else if (layout === 'cluster') {
+    const r = 11 * Math.sqrt(n);            // about 20 units (2.5 body lengths) between neighbours
+    for (let i = 0; i < n; i++) {
+      const a = Math.random() * Math.PI * 2, d = r * Math.sqrt(Math.random());
+      m.x[i] = W / 2 + d * Math.cos(a); m.y[i] = H / 2 + d * Math.sin(a);
+    }
+  }
+  const a0 = Math.random() * Math.PI * 2;
+  for (let i = 0; i < n; i++) {
+    const a = heading === 'aligned' ? a0 : Math.random() * Math.PI * 2, sp = heading === 'still' ? 0.03 * v0 : v0;
+    m.vx[i] = Math.cos(a) * sp; m.vy[i] = Math.sin(a) * sp;
+  }
+  SIM2.px.set(m.x.subarray(0, n)); SIM2.py.set(m.y.subarray(0, n));
+  m.polar = m.polarisation();
+}
+const LAYOUTS = { random: 'Random', grid: 'Grid', cluster: 'Cluster' }, HEADINGS = { random: 'Random', aligned: 'Aligned', still: 'At rest' };
+const cycle = (obj, k) => { const ks = Object.keys(obj); return ks[(ks.indexOf(k) + 1) % ks.length]; };
+
+// Explanations behind the (i) buttons
+const INFO = {
+  P: '<p><b>Polarisation P</b> measures how well a school\u2019s fish point the same way. Treat each fish\u2019s heading as an arrow of length 1; P is the length of the average arrow. P = 1 when all swim the same way, and near 0 when headings cancel out, as in a swarm or a mill. Even random headings give about 1/\u221aN (0.3 for 10 fish), so a small school never reads exactly 0.</p><p>P is worked out for every school of 10 or more fish, then averaged, with each school weighted by its number of fish.</p>',
+  M: '<p><b>Milling M</b> measures rotation about a school\u2019s centre. For each fish, take the arrow from the school\u2019s centre to the fish and the fish\u2019s heading (both of length 1). Their cross product points along the axis the fish is circling. M is the length of the average of these. M = 1 when every fish circles the centre the same way; near 0 for a school swimming straight or a swarm.</p><p>Polarised school: P high, M low. Mill: P low, M high. Swarm: both low (Couzin et al. 2002). Averaged over schools like P.</p>',
+  L: '<p><b>Neighbour alignment</b> is a local measure. For each fish, take the cosine of the angle between its heading and the average heading of the fish it can see: 1 = matching them exactly, 0 = at right angles. It is averaged over every fish that can see at least one other.</p><p>It can stay high while P is low, for example in a mill, where each fish matches its neighbours even though the school as a whole turns.</p>',
+  S: '<p><b>What counts as a school.</b> Two fish are linked if they are closer than 0.8 m (4 body lengths); a school is any chain of linked fish with 10 or more members.</p><p>The state label comes from P and M: polarised (P above 0.65), mill (M above 0.5, P below 0.35), swarm (both below 0.35), otherwise in between. The values are measured every 0.25 s of model time. When schools merge or split they can still change quickly: that is a real event, not noise.</p>',
+  P2: '<p><b>Polarisation</b> here is defined as in the 2D app: treat every fish\u2019s heading as an arrow of length 1 and take the length of the average arrow, over all the fish in the tank. 1 = all swimming the same way; near 0 = headings cancel out.</p><p>With several schools heading different ways it can be low even though each school is well ordered. Random headings give about 1/\u221aN, about 0.12 for 70 fish.</p>'
+};
+// Draws an explanation box over part of a readout canvas
+function drawInfo(c, key, x, y, w, h) {
+  c.fillStyle = '#16233a'; roundRect(c, x, y, w, h, 20); c.fill();
+  c.strokeStyle = '#4aa3df'; c.lineWidth = 3; roundRect(c, x, y, w, h, 20); c.stroke();
+  c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+  const yy = drawRich(c, INFO[key], x + 28, y + 50, w - 56, 26, 35, '#d5deea', '#ffffff');
+  c.fillStyle = COL.muted; c.font = `italic 22px ${FONT}`; c.fillText('Press (i) again to close', x + 28, Math.min(y + h - 20, yy + 6));
+}
+
 function startModel2() {
   const m = new Flat.Model(TANK.W, TANK.H, P2);
   m.setCount(P2.n); m.setPredators(P2.preds); m.scatter();
@@ -980,7 +1072,7 @@ function mulberry32(a) {
 
 // What the main school is doing, from its polarisation and milling (thresholds as in Couzin et al. 2002)
 function schoolState(m) {
-  if (m.main < 12) return ['No school', 'Fish swim on their own'];
+  if (!m.groups) return ['No school', 'No group of 10 or more fish'];
   if (m.polar > 0.65 && m.mill < 0.35) return ['Polarised school', 'Everyone heads the same way'];
   if (m.mill > 0.5 && m.polar < 0.35) return ['Mill (torus)', 'Fish circle round an empty core'];
   if (m.polar < 0.35 && m.mill < 0.35) return ['Swarm', 'Together, but no shared direction'];
@@ -1266,14 +1358,14 @@ AFRAME.registerComponent('info-display', {
 
     // the largest school
     const [st, sub] = schoolState(m);
-    c.fillStyle = COL.muted; c.font = `28px ${FONT}`; c.fillText('Largest school', 40, 302);
+    c.fillStyle = COL.muted; c.font = `28px ${FONT}`; c.fillText('Schools of 10 or more fish', 40, 302);
     c.fillStyle = COL.text; c.font = `700 56px ${FONT}`; c.fillText(st, 40, 366);
     c.fillStyle = '#b9c7da'; c.font = `26px ${FONT}`;
-    c.fillText(`${sub}   ·   ${m.main} of ${m.n} fish   ·   ${m.groups} school${m.groups === 1 ? '' : 's'} of 10+`, 40, 408);
+    c.fillText(`${sub}   ·   ${m.groups} school${m.groups === 1 ? '' : 's'}   ·   largest has ${m.main} of ${m.n} fish`, 40, 408);
 
     const bar = (y, label, v, col) => {
       c.fillStyle = COL.text; c.font = `28px ${FONT}`; c.fillText(label, 40, y);
-      c.fillStyle = col; c.font = `700 40px ${FONT}`; c.textAlign = 'right'; c.fillText(v.toFixed(2), 984, y + 2); c.textAlign = 'left';
+      c.fillStyle = col; c.font = `700 40px ${FONT}`; c.textAlign = 'right'; c.fillText(v.toFixed(2), 916, y + 2); c.textAlign = 'left';
       c.fillStyle = '#1d2a3d'; roundRect(c, 40, y + 18, 944, 16, 8); c.fill();
       c.fillStyle = col; roundRect(c, 40, y + 18, Math.max(16, 944 * clamp(v, 0, 1)), 16, 8); c.fill();
     };
@@ -1285,7 +1377,7 @@ AFRAME.registerComponent('info-display', {
     const px0 = 70, px1 = 984, py0 = 726, py1 = 900, span = 60;
     const h = m.hist, tN = m.t, tA = Math.max(0, tN - span), tB = Math.max(span, tN);
     c.fillStyle = COL.muted; c.font = `24px ${FONT}`;
-    c.fillText(`Largest school, last ${span} s of model time`, 40, 704);
+    c.fillText(`All schools, last ${span} s of model time`, 40, 704);
     c.strokeStyle = 'rgba(143,163,191,0.25)'; c.lineWidth = 1; c.textAlign = 'right'; c.font = `20px ${FONT}`;
     for (const v of [0, 0.5, 1]) {
       const y = py1 - v * (py1 - py0);
@@ -1313,6 +1405,7 @@ AFRAME.registerComponent('info-display', {
     c.fillText('B or Y hides this panel. Walk into the school: fish avoid you.', 40, y); y += 38;
     c.fillStyle = COL.muted; c.font = `22px ${FONT}`;
     c.fillText(`${m.n} fish · model step ${SIM.stepMs.toFixed(1)} ms · ${SIM.fps.toFixed(0)} frames/s`, 40, H - 30);
+    if (SIM.info && SIM.info !== 'P2') drawInfo(c, SIM.info, 24, 664, 976, 512);
     this.c.tex.needsUpdate = true;
   }
 });
@@ -1500,12 +1593,16 @@ const BUTTONS = {
     SIM.model.scare(p.x, p.y, p.z);
   }],
   pause:   [() => P.paused ? '▶  Resume' : '❚❚  Pause', () => { P.paused = !P.paused; }, () => P.paused],
-  scatter: ['Scatter', () => { SIM.model.scatter(); SIM.acc = 0; }],
+  lay3:    [() => 'Start: ' + LAYOUTS[SIM.start.layout], () => { SIM.start.layout = cycle(LAYOUTS, SIM.start.layout); }],
+  head3:   [() => 'Heading: ' + HEADINGS[SIM.start.heading], () => { SIM.start.heading = cycle(HEADINGS, SIM.start.heading); }],
+  restart3:['↺  Restart', () => { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; }],
   hide:    ['Hide panel', () => { SIM.panel = false; }],
   toTank:  ['2D tank  ▶', () => setMode('tank')],
   // tank view
   pause2:  [() => P2.paused ? '▶  Resume' : '❚❚  Pause', () => { P2.paused = !P2.paused; }, () => P2.paused],
-  reset2:  ['Scatter', () => { SIM2.model.scatter(); }],
+  lay2:    [() => 'Start: ' + LAYOUTS[SIM2.start.layout], () => { SIM2.start.layout = cycle(LAYOUTS, SIM2.start.layout); }],
+  head2:   [() => 'Heading: ' + HEADINGS[SIM2.start.heading], () => { SIM2.start.heading = cycle(HEADINGS, SIM2.start.heading); }],
+  restart2:['↺  Restart', () => { arrange2(SIM2.model, SIM2.start.layout, SIM2.start.heading); SIM2.acc = 0; }],
   explain: ['Explain the rules', () => { setMode('tour'); tourGo(0, true); }],
   toOcean: ['◀  3D ocean', () => setMode('ocean')],
   // tour
@@ -1531,7 +1628,7 @@ AFRAME.registerComponent('ui-button', {
       const a = this.data.action;
       if (a.startsWith('p3:')) {             // ocean preset
         const k = a.slice(3); applyPreset(k);
-        if (k === 'mill') { SIM.model.scatter(); SIM.acc = 0; }
+        if (k === 'mill') { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; }
         return;
       }
       if (a.startsWith('p2:')) { applyPreset2(a.slice(3)); return; }   // tank preset
@@ -1610,6 +1707,37 @@ AFRAME.registerComponent('stick-move', {
     // forward is -y on the stick; right is (-f.z, f.x)
     this.rig.position.x += (this.f.x * -y + -this.f.z * x) * s;
     this.rig.position.z += (this.f.z * -y + this.f.x * x) * s;
+  }
+});
+
+
+// ---------- (i) buttons: show or hide the explanation of a measure ----------
+AFRAME.registerComponent('info-button', {
+  schema: { key: { type: 'string' }, size: { type: 'number', default: 0.04 } },
+  init: function () {
+    this.c = makeCanvasPlane(this.data.size, 128, 128);
+    const grp = new THREE.Group(); grp.add(this.c.mesh);
+    this.el.setObject3D('ui', grp);
+    this.hover = false; this.drawn = '';
+    this.el.addEventListener('mouseenter', () => { this.hover = true; });
+    this.el.addEventListener('mouseleave', () => { this.hover = false; });
+    this.el.addEventListener('click', () => {
+      if (!panelActive(this.el)) return;
+      SIM.info = SIM.info === this.data.key ? null : this.data.key;
+    });
+  },
+  tick: function () {
+    setClickable(this.el, panelActive(this.el));
+    const on = SIM.info === this.data.key, key = on + '' + this.hover;
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx; c.clearRect(0, 0, 128, 128);
+    c.fillStyle = on ? '#4aa3df' : this.hover ? '#2c3e55' : '#1b2738';
+    c.beginPath(); c.arc(64, 64, 58, 0, 2 * Math.PI); c.fill();
+    c.strokeStyle = this.hover ? '#ffd166' : '#8fa3bf'; c.lineWidth = 6; c.stroke();
+    c.fillStyle = '#ffffff'; c.font = `italic 700 76px Georgia, serif`; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText('i', 64, 70);
+    this.c.tex.needsUpdate = true;
   }
 });
 
@@ -2055,6 +2183,7 @@ AFRAME.registerComponent('tank-info', {
       .forEach((ln, k) => c.fillText(ln, 40, 164 + k * 36));
     c.fillStyle = COL.muted; c.font = `28px ${FONT}`; c.fillText('Polarisation  (0 = random headings, 1 = all aligned)', 40, 312);
     c.fillStyle = COL.P; c.font = `700 96px ${FONT}`; c.fillText(m.polar.toFixed(2), 40, 410);
+    if (SIM.info === 'P2') { drawInfo(c, 'P2', 24, 440, 976, 520); this.c.tex.needsUpdate = true; return; }
     // history (last 900 steps, 15 s)
     const px0 = 70, px1 = 984, py0 = 470, py1 = 720;
     c.strokeStyle = 'rgba(143,163,191,0.25)'; c.lineWidth = 1; c.textAlign = 'right'; c.font = `20px ${FONT}`;
@@ -2148,8 +2277,8 @@ AFRAME.registerComponent('explain-display', {
         <!-- 3D ocean panel -->
         <a-entity id="panel" mode-visible="mode: ocean" position="0.55 1.02 -1.05" rotation="-30 -28 0">
           <a-entity grab-move="target: #panel; label: Grab here to move panel; width: 0.6" position="0 0.52 0.002"></a-entity>
-          <a-plane width="1.46" height="1.055" position="0 -0.047 -0.004" material="shader: flat; color: #2a3b55; fog: false"></a-plane>
-          <a-plane width="1.44" height="1.035" position="0 -0.047 -0.002" material="shader: flat; color: #0b1320; fog: false"></a-plane>
+          <a-plane width="1.46" height="1.140" position="0 -0.090 -0.004" material="shader: flat; color: #2a3b55; fog: false"></a-plane>
+          <a-plane width="1.44" height="1.120" position="0 -0.090 -0.002" material="shader: flat; color: #0b1320; fog: false"></a-plane>
           <a-entity info-display position="-0.355 -0.047 0.001"></a-entity>
           <a-entity ui-slider="key: sep; min: 0; max: 3; step: 0.1; decimals: 1; label: Separation" position="0.36 0.420 0.002"></a-entity>
           <a-entity ui-slider="key: ali; min: 0; max: 3; step: 0.1; decimals: 1; label: Alignment" position="0.36 0.345 0.002"></a-entity>
@@ -2166,19 +2295,25 @@ AFRAME.registerComponent('explain-display', {
           <a-entity ui-button="action: p3:mill; width: 0.18" position="0.170 -0.350 0.002"></a-entity>
           <a-entity ui-button="action: p3:attack; width: 0.18" position="0.360 -0.350 0.002"></a-entity>
           <a-entity ui-button="action: p3:bait; width: 0.18" position="0.550 -0.350 0.002"></a-entity>
-          <a-entity ui-button="action: startle; width: 0.18" position="0.170 -0.435 0.002"></a-entity>
-          <a-entity ui-button="action: pause; width: 0.18" position="0.360 -0.435 0.002"></a-entity>
-          <a-entity ui-button="action: scatter; width: 0.18" position="0.550 -0.435 0.002"></a-entity>
-          <a-entity ui-button="action: toTank; width: 0.18" position="0.170 -0.520 0.002"></a-entity>
-          <a-entity ui-button="action: explain; width: 0.18" position="0.360 -0.520 0.002"></a-entity>
+          <a-entity ui-button="action: lay3; width: 0.18" position="0.170 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: head3; width: 0.18" position="0.360 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: restart3; width: 0.18" position="0.550 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: startle; width: 0.18" position="0.170 -0.520 0.002"></a-entity>
+          <a-entity ui-button="action: pause; width: 0.18" position="0.360 -0.520 0.002"></a-entity>
           <a-entity ui-button="action: hide; width: 0.18" position="0.550 -0.520 0.002"></a-entity>
+          <a-entity ui-button="action: toTank; width: 0.18" position="0.170 -0.605 0.002"></a-entity>
+          <a-entity ui-button="action: explain; width: 0.37" position="0.455 -0.605 0.002"></a-entity>
+          <a-entity info-button="key: S" position="-0.420 0.170 0.003"></a-entity>
+          <a-entity info-button="key: P" position="-0.034 0.051 0.003"></a-entity>
+          <a-entity info-button="key: M" position="-0.034 -0.002 0.003"></a-entity>
+          <a-entity info-button="key: L" position="-0.034 -0.055 0.003"></a-entity>
         </a-entity>
 
         <!-- 2D tank panel -->
         <a-entity id="panel2" mode-visible="mode: tank" position="1.25 1.15 -0.55" rotation="-22 -58 0">
           <a-entity grab-move="target: #panel2; label: Grab here to move panel; width: 0.6" position="0 0.52 0.002"></a-entity>
-          <a-plane width="1.46" height="1.055" position="0 -0.047 -0.004" material="shader: flat; color: #2a3b55; fog: false"></a-plane>
-          <a-plane width="1.44" height="1.035" position="0 -0.047 -0.002" material="shader: flat; color: #0b1320; fog: false"></a-plane>
+          <a-plane width="1.46" height="1.140" position="0 -0.090 -0.004" material="shader: flat; color: #2a3b55; fog: false"></a-plane>
+          <a-plane width="1.44" height="1.120" position="0 -0.090 -0.002" material="shader: flat; color: #0b1320; fog: false"></a-plane>
           <a-entity tank-info position="-0.355 -0.047 0.001"></a-entity>
           <a-entity ui-slider="obj: P2; key: sep; min: 0; max: 3; step: 0.1; decimals: 1; label: Separation" position="0.36 0.420 0.002"></a-entity>
           <a-entity ui-slider="obj: P2; key: ali; min: 0; max: 3; step: 0.1; decimals: 1; label: Alignment" position="0.36 0.345 0.002"></a-entity>
@@ -2195,10 +2330,13 @@ AFRAME.registerComponent('explain-display', {
           <a-entity ui-button="action: p2:loners; width: 0.18" position="0.170 -0.350 0.002"></a-entity>
           <a-entity ui-button="action: p2:attack; width: 0.18" position="0.360 -0.350 0.002"></a-entity>
           <a-entity ui-button="action: pause2; width: 0.18" position="0.550 -0.350 0.002"></a-entity>
-          <a-entity ui-button="action: reset2; width: 0.18" position="0.170 -0.435 0.002"></a-entity>
-          <a-entity ui-button="action: explain; width: 0.37" position="0.455 -0.435 0.002"></a-entity>
-          <a-entity ui-button="action: toOcean; width: 0.37" position="0.265 -0.520 0.002"></a-entity>
+          <a-entity ui-button="action: lay2; width: 0.18" position="0.170 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: head2; width: 0.18" position="0.360 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: restart2; width: 0.18" position="0.550 -0.435 0.002"></a-entity>
+          <a-entity ui-button="action: explain; width: 0.37" position="0.265 -0.520 0.002"></a-entity>
           <a-entity ui-button="action: hide; width: 0.18" position="0.550 -0.520 0.002"></a-entity>
+          <a-entity ui-button="action: toOcean; width: 0.37" position="0.265 -0.605 0.002"></a-entity>
+          <a-entity info-button="key: P2" position="-0.034 0.163 0.003"></a-entity>
         </a-entity>
 
         <!-- Tour panel -->
