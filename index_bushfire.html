@@ -33,7 +33,8 @@ const TERRAINS = [['hills', 'Rolling hills'], ['hill', 'Single hill'], ['ridges'
 const FUELMAPS = [['mixed', 'Grass + forest'], ['grass', 'All grass'], ['forest', 'All forest']];
 
 const DEFAULTS = { windSpeed: 25, windDir: 315, moisture: 6, speed: 3, slope: true, spotting: false,
-                   timeMap: false, night: false, streaks: true, paused: false };
+                   timeMap: false, night: false, streaks: true, paused: false,
+                   arrows: false, grid: false };   // arrows: speed and direction of the fire edge; grid: show the squares
 
 const SIM = {
   params: Object.assign({}, DEFAULTS),
@@ -395,6 +396,7 @@ SIM.showEq = false;
 SIM.tool = 'ignite';
 SIM.view = { mode: 'table', yaw: 0, zoom: 1, panX: 0, panZ: 0, gx: 0, gz: 0, gyaw: 0 };
 SIM.pending = null;
+SIM.stencilCell = -1;
 const TABLE = { x: 0, y: 0.72, z: -1.9, width: 2.0 };   // the tabletop map: 2 m across, centred 1.9 m ahead
 
 const STEPS = [
@@ -403,15 +405,26 @@ const STEPS = [
     eq: 'Time to cross each 20 m square  =  20 m ÷ rate of spread',
     setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 0, speed: 4 }, ignite: [[0, 0]],
     slider: { key: 'moisture', min: 2, max: 25, step: 0.5, decimals: 1, label: 'Fuel moisture', unit: '%' } },
+  { title: 'Inside the model: squares',
+    text: 'Zoomed in, you can see how the model works. The land is divided into 20 m squares. When a square catches fire, the model works out how long the fire would take to reach each of 16 nearby squares (the arrows): distance ÷ rate of spread. A square ignites at the earliest time any burning square can reach it. Using 16 neighbours, not just the 8 touching ones, keeps fires round rather than octagonal.',
+    eq: 'Arrival time of a square = earliest of (a burning square’s arrival time + distance ÷ rate of spread)',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 0, speed: 0.5 }, ignite: [[0, 0]],
+    view: { zoom: 8 }, stencil: true },
+  { title: 'Wind changes the travel times',
+    text: 'Now a wind blows from the west. Fire spreads faster towards the downwind squares and slower towards the upwind ones, so the times on the arrows change: short downwind, long upwind. Move the wind slider and watch them update. The burning area stretches into an egg shape, one square at a time, and the blue arrows show how fast each part of its edge is moving.',
+    eq: 'Rate towards each neighbour  =  R₀ × moisture factor × wind factor (for that direction) × slope factor',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 30, windDir: 270, speed: 0.5, arrows: true }, ignite: [[0, 0]],
+    view: { zoom: 8 }, stencil: true,
+    slider: { key: 'windSpeed', min: 0, max: 60, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' } },
   { title: 'Wind pushes the fire',
-    text: 'Wind tilts the flames forward over unburnt fuel and blows hot gases ahead, so the fire stretches into an egg shape. The fast front is the head fire. The sides (the flanks) move more slowly, and a backing fire creeps slowly into the wind. Change the wind speed and watch the shape change.',
+    text: 'Wind tilts the flames forward over unburnt fuel and blows hot gases ahead, so the fire stretches into an egg shape. The fast front is the head fire. The sides (the flanks) move more slowly, and a backing fire creeps slowly into the wind. The blue arrows show how fast each part of the edge is moving. Change the wind speed and watch the shape change.',
     eq: 'Head fire:  R = R₀ × e^(0.05 U)       Length ÷ width ≈ 1 + 0.0012 U^2.15     (U = wind in km/h)',
-    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 30, windDir: 270, speed: 2 }, ignite: [[-900, 0]],
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 30, windDir: 270, speed: 2, arrows: true }, ignite: [[-900, 0]],
     slider: { key: 'windSpeed', min: 0, max: 60, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' } },
   { title: 'Fires run uphill',
-    text: 'On a slope the flames lean towards the fuel above them and pre-heat it, so fires race uphill and slow down going downhill. A rule of thumb from Australian research: every 10° of upward slope roughly doubles the speed. There is no wind here. Switch the slope effect off and replay to compare: the fire stays almost a circle.',
+    text: 'The fire starts at the western foot of the hill, with no wind. On a slope the flames lean towards the fuel above them and pre-heat it, so the fire races uphill and slows going down the far side: the blue arrows show the speed of each part of its edge. Every 10° of upward slope roughly doubles the speed. Switch the slope effect off and replay: the arrows become equal.',
     eq: 'Slope factor  ≈  e^(0.069 θ)  ≈  2^(θ ÷ 10°)       (McArthur’s rule of thumb, θ = slope)',
-    setup: { terrain: 'hill', fuel: 'grass' }, params: { windSpeed: 0, speed: 3 }, ignite: [[0, 680]],
+    setup: { terrain: 'hill', fuel: 'grass' }, params: { windSpeed: 0, speed: 3, arrows: true }, ignite: [[-680, 0]],
     toggle: 'slope' },
   { title: 'Fuel and firebreaks',
     text: 'Grass fires spread fast but burn out within minutes. Forest fires burn for much longer, with far taller flames. Bare ground (light brown) has nothing to burn. The Firebreak tool is now selected on the tools panel: hold the trigger and sweep to clear a break in front of the fire, and see whether it holds.',
@@ -426,7 +439,7 @@ const STEPS = [
   { title: 'The wind change',
     text: 'In south-east Australia the worst fire days often bring a hot north-westerly wind followed by a cooler south-westerly change. Watch the fire stretch out towards the south-east, then the wind swings round: the long eastern flank suddenly becomes a head fire several times wider. This happened on Ash Wednesday (1983) and Black Saturday (2009).',
     eq: 'Wind swings from the north-west (315°) to the south-west (225°)',
-    setup: { terrain: 'hills', fuel: 'grass' }, params: { windSpeed: 30, windDir: 315, speed: 2.5 }, ignite: [[-950, -950]],
+    setup: { terrain: 'hills', fuel: 'grass' }, params: { windSpeed: 30, windDir: 315, speed: 2.5, arrows: true }, ignite: [[-950, -950]],
     windChange: { at: 22, dir: 225, speed: 30 } },
   { title: 'Reading a fire map',
     text: 'Each white line joins places the fire reached at the same time, here every 10 minutes, and the colours run from early (purple) to recent (yellow). Where the lines are far apart the fire moved fast; where they bunch up it was slow. Look for fast runs uphill and with the wind. Fire agencies use simulators that produce maps like this to forecast where a fire will go.',
@@ -442,16 +455,18 @@ const STEPS = [
 function applyStep(i) {
   SIM.step = clamp(i, 0, STEPS.length - 1);
   const st = STEPS[SIM.step];
-  // the explainer is viewed on the tabletop, with the whole map in view, so the fire's shape is easy to see
-  Object.assign(SIM.view, { mode: 'table', yaw: 0, zoom: 1, panX: 0, panZ: 0 });
+  // the explainer is viewed on the tabletop: the whole map, or zoomed in on the first fire to see the squares
+  const zoom = st.view ? st.view.zoom : 1, at = st.ignite ? st.ignite[0] : [0, 0], s = TABLE.width / L * zoom;
+  Object.assign(SIM.view, { mode: 'table', yaw: 0, zoom, panX: zoom > 1 ? -at[0] * s : 0, panZ: zoom > 1 ? -at[1] * s : 0 });
   if (st.keep) return;
+  SIM.stencilCell = st.stencil ? cellIdx(at[0], at[1]) : -1;
   genTerrain(st.setup.terrain); genFuel(st.setup.fuel);
   resetFire();
   Object.assign(SIM.params, DEFAULTS, st.params);
   if (st.tool) SIM.tool = st.tool;
   SIM.pending = { at: performance.now() + 800, pts: st.ignite, wc: st.windChange };
 }
-function enterExplainer() { SIM.mode = 'explain'; applyStep(0); }
+function enterExplainer() { SIM.mode = 'explain'; if (N !== 128) setResolution(128); applyStep(0); }   // the explainer uses 20 m squares
 function exitExplainer() { SIM.mode = 'main'; SIM.pending = null; }
 
 // Fire centre (for facing the viewer towards it)
@@ -538,7 +553,8 @@ function ramp(cols, t, out) {
 const UNI = {
   uSun: { value: new THREE.Vector3(-0.45, 0.8, -0.4).normalize() },   // afternoon sun in the north-west
   uLight: { value: 0.85 }, uAmb: { value: 0.38 }, uNow: { value: 0 }, uT0: { value: 0 },
-  uContour: { value: 10 }, uShowTime: { value: 0 }, uTopo: { value: 0.14 }, uSpeck: { value: 0 }
+  uContour: { value: 10 }, uShowTime: { value: 0 }, uTopo: { value: 0.14 }, uSpeck: { value: 0 },
+  uGrid: { value: 0 }, uGridDX: { value: 20 }, uGridOff: { value: 64 }
 };
 const HALFH = { value: 600 };   // half the viewport height in pixels, for particle sizes
 
@@ -559,7 +575,7 @@ vec3 shade(vec3 alb, vec3 n, float glow) {
   return c + vec3(1.0, 0.33, 0.05) * glow * 1.8 + vec3(1.0, 0.8, 0.35) * pow(glow, 3.0) * 1.4;
 }`;
 const TERRAIN_FS = LIGHT_FS + `
-uniform float uNow; uniform float uT0; uniform float uContour; uniform float uShowTime; uniform float uTopo; uniform float uSpeck;
+uniform float uNow; uniform float uT0; uniform float uContour; uniform float uShowTime; uniform float uTopo; uniform float uSpeck; uniform float uGrid; uniform float uGridDX; uniform float uGridOff;
 varying vec3 vAlb; varying float vGlow; varying float vT; varying vec3 vN; varying float vH; varying vec2 vXZ;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float vnoise(vec2 p) {
@@ -577,6 +593,10 @@ void main() {
   float g = vGlow * mix(1.0, 0.1 + 2.2 * smoothstep(0.5, 0.85, n), uSpeck);
   vec3 c = shade(alb, vN, g);
   if (uShowTime > 0.5 && vT < uNow) c = mix(c, vec3(1.0), 0.85 * lineMask((vT - uT0) / uContour, 1.5));
+  if (uGrid > 0.0) {      // edges of the model's grid squares
+    float m = max(lineMask(vXZ.x / uGridDX + uGridOff, 1.0), lineMask(vXZ.y / uGridDX + uGridOff, 1.0));
+    c = mix(c, vec3(0.02), uGrid * m);
+  }
   gl_FragColor = vec4(c, 1.0);
   #include <colorspace_fragment>
 }`;
@@ -760,7 +780,7 @@ AFRAME.registerComponent('fire-world', {
     WORLD.obj = this.el.object3D; WORLD.comp = this;
     const g = this.g = new THREE.Group();
     this.buildTerrain(); this.buildSkirt(); this.buildTrees(); this.buildParticles();
-    this.buildStreaks(); this.buildWind(); this.buildCompass(); this.buildRings();
+    this.buildStreaks(); this.buildWind(); this.buildCompass(); this.buildRings(); this.buildOverlays();
     this.el.setObject3D('mesh', g);
     this.tv = -1; this.fv = -1; this.treeDirty = true; this.treeT = 0;
     this.flaming = []; this.smould = [];
@@ -930,12 +950,117 @@ AFRAME.registerComponent('fire-world', {
     r.scale.setScalar(radius); r.material.color.set(color);
   },
 
+  buildOverlays: function () {
+    const sh = new THREE.Shape();      // flat arrow, 1 unit long along +x
+    sh.moveTo(0, -0.12); sh.lineTo(0.7, -0.12); sh.lineTo(0.7, -0.32); sh.lineTo(1, 0);
+    sh.lineTo(0.7, 0.32); sh.lineTo(0.7, 0.12); sh.lineTo(0, 0.12); sh.lineTo(0, -0.12);
+    const geo = new THREE.ShapeGeometry(sh).rotateX(-Math.PI / 2);
+    const arrowMesh = (col) => {
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.92,
+                                side: THREE.DoubleSide, depthTest: false, depthWrite: false }));
+      m.renderOrder = 26; m.visible = false; this.g.add(m); return m;
+    };
+    // the 16 neighbour steps from one square, each labelled with its travel time
+    this.stencil = NB.map(() => {
+      const cv = document.createElement('canvas'); cv.width = 256; cv.height = 96;
+      const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false }));
+      sp.renderOrder = 28; sp.visible = false; this.g.add(sp);
+      return { arrow: arrowMesh('#ffd166'), sp, cv, tex, txt: '' };
+    });
+    // arrows along the fire edge: speed and direction of spread
+    this.edgeArrows = [];
+    for (let k = 0; k < 40; k++) this.edgeArrows.push(arrowMesh('#5fe3ff'));
+    this.edgeT = 0;
+    this.slowC = lin('#7cc4ff'); this.fastC = lin('#ffb347');
+  },
+  updateOverlays: function (t) {
+    const v = SIM.view, s = this.el.object3D.scale.x, table = v.mode === 'table';
+    // ---- neighbour arrows (explainer "inside the model" steps) ----
+    const st = STEPS[SIM.step], showSt = table && SIM.mode === 'explain' && st.stencil && SIM.stencilCell >= 0;
+    const c0 = SIM.stencilCell;
+    if (showSt && !SIM.P) updateP();
+    const R0 = showSt && SIM.fuel[c0] ? FUELS[SIM.fuel[c0]].R0 * SIM.P.moist : 1;
+    NB.forEach((nb, k) => {
+      const o = this.stencil[k];
+      let show = showSt;
+      const i = c0 % N + nb.di, j = ((c0 / N) | 0) + nb.dj, b = j * N + i;
+      if (show && (i < 0 || j < 0 || i >= N || j >= N)) show = false;
+      const Rt = show ? spreadRate(c0, b, nb) : 0;
+      if (Rt <= 0) show = false;
+      o.arrow.visible = show; o.sp.visible = show;
+      if (!show) return;
+      const x0 = cellX(c0 % N), z0 = cellX((c0 / N) | 0), y0 = SIM.h[c0] + 2;
+      const len = nb.d - 9, f = clamp((Math.log(Rt / R0) + 1.6) / 3.2, 0, 1);
+      o.arrow.position.set(x0 + nb.ux * 4, y0, z0 + nb.uz * 4);
+      o.arrow.rotation.y = Math.atan2(-nb.uz, nb.ux);
+      o.arrow.scale.set(len, 1, 2.4);
+      o.arrow.material.color.lerpColors(this.slowC, this.fastC, f);
+      o.sp.position.set(x0 + nb.di * DX, SIM.h[b] + 7, z0 + nb.dj * DX);
+      o.sp.scale.set(13, 13 * 96 / 256, 1);
+      const time = nb.d / Rt, txt = time < 10 ? time.toFixed(1) + ' min' : Math.round(time) + ' min';
+      if (txt !== o.txt) {
+        o.txt = txt;
+        const g = o.cv.getContext('2d');
+        g.clearRect(0, 0, 256, 96);
+        g.fillStyle = 'rgba(8,14,24,0.78)'; roundRect(g, 4, 10, 248, 76, 24); g.fill();
+        g.fillStyle = '#ffffff'; g.font = `700 50px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(txt, 128, 50); o.tex.needsUpdate = true;
+      }
+    });
+    // ---- arrows along the edge of the fire ----
+    const showE = SIM.params.arrows && SIM.started && table;
+    if (!showE) { for (const a of this.edgeArrows) a.visible = false; return; }
+    if (t - this.edgeT < 400) return;
+    this.edgeT = t;
+    const T = SIM.tIgn, now = SIM.now, spacing = Math.max(2.5 * DX, 0.09 / s);
+    const bins = new Map();
+    for (const c of SIM.active) {
+      if (now - T[c] > 2.5) continue;                      // only squares the fire reached recently
+      const x = cellX(c % N), z = cellX((c / N) | 0);
+      const key = Math.floor((x + HALF) / spacing) * 1000 + Math.floor((z + HALF) / spacing);
+      if (!bins.has(key)) bins.set(key, c);
+    }
+    const picks = [...bins.values()];
+    for (let k = picks.length - 1; k > 0; k--) { const r = (Math.random() * (k + 1)) | 0; [picks[k], picks[r]] = [picks[r], picks[k]]; }
+    let n = 0;
+    for (const c of picks) {
+      if (n >= this.edgeArrows.length) break;
+      // fit a plane to nearby arrival times: spread direction = gradient direction, speed = 1 / |gradient|
+      const ci = c % N, cj = (c / N) | 0;
+      let sxx = 0, sxz = 0, szz = 0, sxt = 0, szt = 0, m = 0;
+      for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+        const i = ci + di, j = cj + dj;
+        if (i < 0 || j < 0 || i >= N || j >= N) continue;
+        const tt = T[j * N + i];
+        if (!isFinite(tt)) continue;
+        const dt = tt - T[c], x = di * DX, z = dj * DX;
+        sxx += x * x; sxz += x * z; szz += z * z; sxt += x * dt; szt += z * dt; m++;
+      }
+      const det = sxx * szz - sxz * sxz;
+      if (m < 5 || det <= 0) continue;
+      const gx = (szz * sxt - sxz * szt) / det, gz = (sxx * szt - sxz * sxt) / det, gm = Math.hypot(gx, gz);
+      if (gm < 1e-6) continue;
+      const speed = 1 / gm;                                 // metres per minute
+      // arrow length = distance covered in 10 minutes (less when zoomed in), kept within a readable size on the table
+      const len = clamp(speed * 10 / Math.sqrt(v.zoom), 0.03 / s, 0.35 / s);
+      const a = this.edgeArrows[n++], ux = gx / gm, uz = gz / gm;
+      a.visible = true;
+      a.position.set(cellX(ci), SIM.h[c] + 6, cellX(cj));
+      a.rotation.y = Math.atan2(-uz, ux);
+      a.scale.set(len, 1, 0.035 / s);
+    }
+    for (let k = n; k < this.edgeArrows.length; k++) this.edgeArrows[k].visible = false;
+  },
+
   applyView: function () {
     const v = SIM.view, o = this.el.object3D;
     if (v.mode === 'table') {
       const s = TABLE.width / L * v.zoom;
       o.scale.setScalar(s); o.rotation.set(0, v.yaw, 0);
-      o.position.set(TABLE.x + v.panX, TABLE.y + 70 * s, TABLE.z + v.panZ);
+      // when zoomed, lower the map so the lowest ground stays at table height rather than rising up to your face
+      const s0 = TABLE.width / L;
+      o.position.set(TABLE.x + v.panX, TABLE.y + 70 * s0 - (this.hMin || 0) * (s - s0), TABLE.z + v.panZ);
     } else {
       o.scale.setScalar(1); o.rotation.set(0, v.gyaw, 0);
       const p = this.tv3.set(v.gx, heightAt(v.gx, v.gz), v.gz).applyAxisAngle(new THREE.Vector3(0, 1, 0), v.gyaw);
@@ -1054,10 +1179,11 @@ AFRAME.registerComponent('fire-world', {
       const list = fromFlame ? fl : sm;
       if (!list.length) break;
       const c = list[(R() * list.length) | 0], forest = SIM.fuel[c] === FOREST, [x, y, z] = cellPos(c);
-      const plume = fromFlame ? (forest ? 1000 : 380) * Math.sqrt(flameH(c) / FUELS[SIM.fuel[c]].flameH) : 160;
+      const zf = SIM.view.mode === 'table' ? 1 / Math.sqrt(SIM.view.zoom) : 1;   // smaller plumes when zoomed in
+      const plume = zf * (fromFlame ? (forest ? 1000 : 380) * Math.sqrt(flameH(c) / FUELS[SIM.fuel[c]].flameH) : 160);
       const life = 7 + R() * 4, drift = U * 5 * (0.5 + 0.5 * R());
       smk.spawn(x, y + 5, z, w[0] * drift + (R() - 0.5) * 20, plume / life * (0.7 + 0.6 * R()),
-                w[1] * drift + (R() - 0.5) * 20, life, fromFlame ? 50 : 25, fromFlame ? 230 + 200 * R() : 90,
+                w[1] * drift + (R() - 0.5) * 20, life, zf * (fromFlame ? 50 : 25), zf * (fromFlame ? 230 + 200 * R() : 90),
                 fromFlame && forest ? 1 : 0.3);
     }
     // a burst of sparks wherever a new fire starts (including spot fires)
@@ -1082,7 +1208,7 @@ AFRAME.registerComponent('fire-world', {
     b.update(0);
   },
   updateStreaks: function (dt) {
-    const on = SIM.params.streaks && SIM.params.windSpeed >= 1 && SIM.view.mode === 'table';
+    const on = SIM.params.streaks && SIM.params.windSpeed >= 1 && SIM.view.mode === 'table' && SIM.view.zoom < 3;
     this.streaks.visible = on;
     if (!on) return;
     const s = this.st, w = windToward(), U = SIM.params.windSpeed, sp = U * 5, len = Math.max(40, U * 5);
@@ -1116,7 +1242,11 @@ AFRAME.registerComponent('fire-world', {
     const dt = Math.min((dtMs || 16) / 1000, 0.1), v = SIM.view, sc = this.el.sceneEl;
     WORLD.boost = v.mode === 'table' ? 2.5 : 1;
     this.applyView();
-    if (SIM.terrainVer !== this.tv) { this.tv = SIM.terrainVer; this.updateTerrain(); this.treeDirty = true; }
+    if (SIM.terrainVer !== this.tv) {
+      this.tv = SIM.terrainVer; this.updateTerrain(); this.treeDirty = true;
+      let m = Infinity; for (let c = 0; c < N * N; c++) if (SIM.h[c] < m) m = SIM.h[c];
+      this.hMin = m;
+    }
     if (SIM.fuelVer !== this.fv) { this.fv = SIM.fuelVer; this.treeDirty = true; }
     if (this.treeDirty && t - this.treeT > 250) { this.treeDirty = false; this.treeT = t; this.layoutTrees(); }
     this.updateCells(t);
@@ -1126,6 +1256,7 @@ AFRAME.registerComponent('fire-world', {
     this.updateBrands();
     this.updateStreaks(dt);
     this.updateWindArrow();
+    this.updateOverlays(t);
     // particle sizes need the world scale and the viewport size
     const r = sc.renderer;
     const bl = r.xr.isPresenting && r.xr.getBaseLayer ? r.xr.getBaseLayer() : null;
@@ -1137,8 +1268,10 @@ AFRAME.registerComponent('fire-world', {
     NIGHT += ((SIM.params.night ? 1 : 0) - NIGHT) * Math.min(1, dt * 3);
     UNI.uLight.value = 0.85 - 0.79 * NIGHT; UNI.uAmb.value = 0.38 - 0.32 * NIGHT;
     UNI.uNow.value = SIM.now; UNI.uT0.value = SIM.t0; UNI.uShowTime.value = SIM.params.timeMap ? 1 : 0;
-    UNI.uTopo.value = v.mode === 'table' ? 0.14 : 0.05;
+    UNI.uTopo.value = v.mode === 'table' ? 0.2 : 0.05;
     UNI.uSpeck.value = v.mode === 'table' ? 0 : 1;
+    UNI.uGridDX.value = DX; UNI.uGridOff.value = HALF / DX + 0.5;
+    UNI.uGrid.value = v.mode !== 'table' ? 0 : Math.max(SIM.params.grid ? 0.45 : 0, 0.7 * clamp((v.zoom - 2.5) / 2.5, 0, 1));
     this.skirtMat.color.setScalar(1 - 0.8 * NIGHT);
   }
 });
@@ -1556,6 +1689,8 @@ AFRAME.registerComponent('ui-button', {
       case 'spotting': p.spotting = !p.spotting; break;
       case 'windchange': SIM.windChange = { at: SIM.started ? SIM.now - SIM.t0 : 0, dir: (p.windDir + 270) % 360 }; break;
       case 'timemap': p.timeMap = !p.timeMap; break;
+      case 'arrows': p.arrows = !p.arrows; break;
+      case 'grid': p.grid = !p.grid; break;
       case 'night': p.night = !p.night; break;
       case 'streaks': p.streaks = !p.streaks; break;
       case 'pause': p.paused = !p.paused; break;
@@ -1587,6 +1722,8 @@ AFRAME.registerComponent('ui-button', {
       case 'spotting': return [`Embers: ${onOff(p.spotting)}`, p.spotting];
       case 'windchange': return [SIM.windChange ? 'Wind change coming…' : 'Wind change  ↻', !!SIM.windChange];
       case 'timemap': return [`Fire map: ${onOff(p.timeMap)}`, p.timeMap];
+      case 'arrows': return [`Spread arrows: ${onOff(p.arrows)}`, p.arrows];
+      case 'grid': return [`Grid lines: ${onOff(p.grid)}`, p.grid];
       case 'night': return [`Night: ${onOff(p.night)}`, p.night];
       case 'streaks': return [`Wind streaks: ${onOff(p.streaks)}`, p.streaks];
       case 'pause': return [p.paused ? '▶  Resume' : '❚❚  Pause', p.paused];
@@ -1763,10 +1900,10 @@ AFRAME.registerComponent('explain-display', {
     c.fillStyle = COL.muted; c.font = `600 24px ${FONT}`;
     c.fillText(`STEP ${SIM.step + 1} OF ${STEPS.length}`, 44 + STEPS.length * 30 + 16, 53);
     c.fillStyle = COL.text; c.font = `700 48px ${FONT}`; c.fillText(st.title, 40, 122);
-    c.font = `30px ${FONT}`; c.fillStyle = '#d5deea';
+    c.font = `28px ${FONT}`; c.fillStyle = '#d5deea';
     const lines = wrapLines(c, st.text, 944);
-    lines.forEach((ln, k) => c.fillText(ln, 40, 174 + k * 40));
-    let y = 174 + lines.length * 40 + 6;
+    lines.forEach((ln, k) => c.fillText(ln, 40, 172 + k * 37));
+    let y = 172 + lines.length * 37 + 6;
     if (SIM.showEq) {
       c.font = `600 26px ${FONT}`;
       const el = wrapLines(c, st.eq, 920);
@@ -1856,8 +1993,8 @@ AFRAME.registerComponent('auto-height', {
         <!-- Main control panel (right) -->
         <a-entity id="panel" mode-visible="mode: main" position="0.95 1.0 -0.6" rotation="-35 -38 0">
           <a-entity grab-move="target: #panel; label: Grab here to move panel; width: 0.6" position="0 0.46 0.002"></a-entity>
-          <a-plane width="1.48" height="0.82" position="0 0.03 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
-          <a-plane width="1.46" height="0.80" position="0 0.03 -0.002" material="shader: flat; color: #0b1320"></a-plane>
+          <a-plane width="1.48" height="0.91" position="0 -0.015 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
+          <a-plane width="1.46" height="0.89" position="0 -0.015 -0.002" material="shader: flat; color: #0b1320"></a-plane>
 
           <a-entity info-display position="-0.36 0.17 0.001"></a-entity>
           <a-entity ui-button="action: terrain; width: 0.31" position="-0.525 -0.13 0.002"></a-entity>
@@ -1866,6 +2003,8 @@ AFRAME.registerComponent('auto-height', {
           <a-entity ui-button="action: spotting; width: 0.31" position="-0.195 -0.22 0.002"></a-entity>
           <a-entity ui-button="action: windchange; width: 0.31" position="-0.525 -0.31 0.002"></a-entity>
           <a-entity ui-button="action: timemap; width: 0.31" position="-0.195 -0.31 0.002"></a-entity>
+          <a-entity ui-button="action: arrows; width: 0.31" position="-0.525 -0.40 0.002"></a-entity>
+          <a-entity ui-button="action: grid; width: 0.31" position="-0.195 -0.40 0.002"></a-entity>
 
           <a-entity ui-slider="key: windSpeed; min: 0; max: 80; step: 1; decimals: 0; label: Wind speed; unit: km/h"
                     position="0.36 0.36 0.002"></a-entity>
