@@ -44,10 +44,10 @@ const HOUSE_BURN = 30;                       // minutes a house burns before it 
 
 const DEFAULTS = { windSpeed: 25, windDir: 315, moisture: 6, speed: 4, slope: true, spotting: false,
                    timeMap: false, night: false, streaks: true, paused: false,
-                   arrows: false, grid: false };   // arrows: speed and direction of the fire edge; grid: show the squares
+                   arrows: false };   // arrows: speed and direction of the fire edge
 
 const SIM = {
-  params: Object.assign({}, DEFAULTS),
+  params: Object.assign({ brush: 1.5 }, DEFAULTS),     // brush: size of the landscape tools (kept when other settings reset)
   terrain: 'hills', fuelMap: 'mixed', built: 'none',
   active: [], flaming: [], smould: [], justBurnt: [], embers: [], flashes: [],
   houses: [], lines: [], linesVer: 0, housesVer: 0,
@@ -154,19 +154,65 @@ function rasterSeg(x0, z0, x1, z1, type) {
     }
   }
 }
+function rasterLine(line) {
+  const p = line.pts;
+  for (let k = 1; k < p.length; k++) rasterSeg(p[k - 1][0], p[k - 1][1], p[k][0], p[k][1], line.type);
+}
+// Add a trail or road through the given points. Points are added every 20 m or so, so that pieces can be erased later.
 function addLine(type, pts) {
-  const line = { type, pts: pts.map((p) => [p[0], p[1]]) };
+  const dense = [[pts[0][0], pts[0][1]]];
+  for (let k = 1; k < pts.length; k++) {
+    const a = pts[k - 1], b = pts[k], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 20));
+    for (let s = 1; s <= n; s++) dense.push([a[0] + (b[0] - a[0]) * s / n, a[1] + (b[1] - a[1]) * s / n]);
+  }
+  const line = { type, pts: dense };
   SIM.lines.push(line);
-  for (let k = 1; k < pts.length; k++) rasterSeg(pts[k - 1][0], pts[k - 1][1], pts[k][0], pts[k][1], type);
-  if (pts.length === 1) rasterSeg(pts[0][0], pts[0][1], pts[0][0], pts[0][1], type);
+  rasterLine(line);
   SIM.linesVer++; SIM.fuelVer++; SIM.dirty = true;
   return line;
 }
-function extendLine(line, x, z) {
-  const p = line.pts[line.pts.length - 1];
-  line.pts.push([x, z]);
-  rasterSeg(p[0], p[1], x, z, line.type);
-  SIM.linesVer++; SIM.fuelVer++; SIM.dirty = true;
+// The nearest point on an existing trail or road within maxDist, so new pieces can join on neatly
+function snapPoint(x, z, maxDist) {
+  let best = null, bd = maxDist;
+  for (const line of SIM.lines) for (const p of line.pts) {
+    const d = Math.hypot(p[0] - x, p[1] - z);
+    if (d < bd) { bd = d; best = p; }
+  }
+  return best ? [best[0], best[1]] : [x, z];
+}
+// Erase houses, trails, roads and cleared ground inside a circle, leaving grass
+function eraseAt(x, z, radius) {
+  const nh = SIM.houses.length;
+  SIM.houses = SIM.houses.filter((h) => Math.hypot(h.x - x, h.z - z) > radius || h.state !== 0);
+  if (SIM.houses.length !== nh) SIM.housesVer++;
+  let cut = false; const kept = [];
+  for (const line of SIM.lines) {
+    let run = [];
+    for (const p of line.pts) {
+      if (Math.hypot(p[0] - x, p[1] - z) <= radius) { cut = true; if (run.length > 1) kept.push({ type: line.type, pts: run }); run = []; }
+      else run.push(p);
+    }
+    if (run.length > 1) kept.push({ type: line.type, pts: run });
+  }
+  if (cut) { SIM.lines = kept; SIM.linesVer++; }
+  const r = Math.ceil(radius / DX), ic = Math.round((x + HALF) / DX), jc = Math.round((z + HALF) / DX);
+  let changed = false;
+  for (let j = jc - r; j <= jc + r; j++) for (let i = ic - r; i <= ic + r; i++) {
+    if (i < 0 || j < 0 || i >= N || j >= N) continue;
+    const dx = cellX(i) - x, dz = cellX(j) - z, c = j * N + i;
+    if (dx * dx + dz * dz > radius * radius || SIM.state[c] !== 0 || SIM.fuel[c] !== NONE) continue;
+    SIM.fuel[c] = GRASS; SIM.bw[c] = 0; changed = true;
+  }
+  if (!changed && !cut && SIM.houses.length === nh) return;
+  // put back whatever still stands at the edge of the erased circle
+  for (const h of SIM.houses) if (Math.hypot(h.x - x, h.z - z) < radius + 30) paintFuel(h.x, h.z, 14, NONE);
+  for (const line of SIM.lines) {
+    const p = line.pts;
+    for (let k = 1; k < p.length; k++) {
+      if (Math.hypot(p[k][0] - x, p[k][1] - z) < radius + 40) rasterSeg(p[k - 1][0], p[k - 1][1], p[k][0], p[k][1], line.type);
+    }
+  }
+  SIM.fuelVer++; SIM.dirty = true;
 }
 // Paint fuel (GRASS or FOREST) or clear it (NONE) inside a circle. Trails and roads are left alone.
 function paintFuel(x, z, radius, f) {
@@ -829,7 +875,7 @@ const UNI = {
   uLight: { value: 0.85 }, uAmb: { value: 0.38 }, uNow: { value: 0 }, uT0: { value: 0 },
   uContour: { value: 10 }, uShowTime: { value: 0 }, uTopo: { value: 0.14 }, uSpeck: { value: 0 },
   uGrid: { value: 0 }, uGridDX: { value: DX }, uGridOff: { value: 64 }, uTime: { value: 0 },
-  uTexA: { value: null }, uTexT: { value: null }, uBig: { value: 1 }
+  uTexA: { value: null }, uTexT: { value: null }, uBig: { value: 1 }, uN: { value: 384 }
 };
 const HALFH = { value: 600 };   // half the viewport height in pixels, for particle sizes
 
@@ -850,7 +896,7 @@ vec3 shade(vec3 alb, vec3 n, float glow) {
   return c + vec3(1.0, 0.33, 0.05) * glow * 1.8 + vec3(1.0, 0.8, 0.35) * pow(glow, 3.0) * 1.4;
 }`;
 const TERRAIN_FS = LIGHT_FS + `
-uniform sampler2D uTexA; uniform sampler2D uTexT; uniform float uTime;
+uniform sampler2D uTexA; uniform sampler2D uTexT; uniform float uTime; uniform float uN;
 uniform float uNow; uniform float uT0; uniform float uContour; uniform float uShowTime; uniform float uTopo; uniform float uSpeck; uniform float uGrid; uniform float uGridDX; uniform float uGridOff;
 varying vec2 vUv; varying vec3 vN; varying float vH; varying vec2 vXZ;
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
@@ -865,14 +911,20 @@ vec3 fireMapColour(float t) {
   vec3 c = t < 1.0 ? mix(c0, c1, t) : t < 2.0 ? mix(c1, c2, t - 1.0) : t < 3.0 ? mix(c2, c3, t - 2.0) : mix(c3, c4, t - 3.0);
   return pow(c, vec3(2.2)) * 0.9;
 }
+float timeAt(vec2 ij) {
+  vec4 t = texture2D(uTexT, (ij + 0.5) / uN);
+  return (t.r * 65280.0 + t.g * 255.0) * 0.02;
+}
 float lineMask(float v, float px) {
   float fw = max(fwidth(v), 1e-5);
   return 1.0 - clamp(abs(fract(v - 0.5) - 0.5) / fw / px, 0.0, 1.0);
 }
 void main() {
   vec4 a = texture2D(uTexA, vUv);
-  vec4 tt = texture2D(uTexT, vUv);
-  float vT = (tt.r * 65280.0 + tt.g * 255.0) * 0.02;
+  // arrival time, blended smoothly between the four nearest squares (done here, at full precision)
+  vec2 st = vUv * uN - 0.5, i0 = floor(st), f = st - i0;
+  f = f * f * (3.0 - 2.0 * f);
+  float vT = mix(mix(timeAt(i0), timeAt(i0 + vec2(1.0, 0.0)), f.x), mix(timeAt(i0 + vec2(0.0, 1.0)), timeAt(i0 + vec2(1.0, 1.0)), f.x), f.y);
   bool mapped = uShowTime > 0.5 && vT < uNow;
   vec3 alb = (mapped ? fireMapColour((vT - uT0) / max(uNow - uT0, 1.0)) : a.rgb) * (1.0 - uTopo * lineMask(vH / 50.0, 1.0));
   // burning ground flickers, square by square
@@ -882,7 +934,7 @@ void main() {
   float n = 0.6 * vnoise(vXZ / 2.5) + 0.4 * vnoise(vXZ / 0.9);
   float g = a.a * flick * mix(1.0, 0.1 + 2.2 * smoothstep(0.5, 0.85, n), uSpeck);
   vec3 c = shade(alb, vN, g);
-  if (mapped) c = mix(c, vec3(1.0), 0.85 * lineMask((vT - uT0) / uContour, 1.5));
+  if (mapped) c = mix(c, vec3(1.0), 0.75 * lineMask((vT - uT0) / uContour, 1.0));
   if (uGrid > 0.0) {      // edges of the model's grid squares
     float m = max(lineMask(vXZ.x / uGridDX + uGridOff, 1.0), lineMask(vXZ.y / uGridDX + uGridOff, 1.0));
     c = mix(c, vec3(0.02), uGrid * m);
@@ -1146,7 +1198,7 @@ AFRAME.registerComponent('fire-world', {
     this.rib = { uWiden: { value: 1 }, uLift: { value: 0.3 }, uBright: { value: 1 } };
     this.ribbons = [];
     this.buildTerrain(); this.buildSkirt(); this.buildTrees(); this.buildHouses(); this.buildParticles();
-    this.buildStreaks(); this.buildWind(); this.buildCompass(); this.buildRings(); this.buildOverlays();
+    this.buildStreaks(); this.buildWind(); this.buildCompass(); this.buildRings(); this.buildOverlays(); this.buildPreview();
     this.el.setObject3D('mesh', g);
     this.tv = -1; this.fv = -1; this.lv = -1; this.hv = -1; this.treeDirty = true; this.treeT = 0; this.terrT = 0; this.cellT = 0;
     this.grassC = new THREE.Color(); this.tmpC = new THREE.Color(); this.tmpC2 = new THREE.Color();
@@ -1180,6 +1232,7 @@ AFRAME.registerComponent('fire-world', {
     };
     this.dA = new Uint8Array(N * N * 4); this.dT = new Uint8Array(N * N * 4).fill(255);
     this.texA = tex(this.dA, true); this.texT = tex(this.dT, false);
+    this.texT.magFilter = THREE.NearestFilter; this.texT.minFilter = THREE.NearestFilter; UNI.uN.value = N;
     UNI.uTexA.value = this.texA; UNI.uTexT.value = this.texT;
     const mat = new THREE.ShaderMaterial({ uniforms: UNI, vertexShader: TERRAIN_VS, fragmentShader: TERRAIN_FS });
     this.terrain = new THREE.Mesh(geo, mat);
@@ -1388,6 +1441,26 @@ AFRAME.registerComponent('fire-world', {
     s.x[k] = (Math.random() * 2 - 1) * HALF; s.z[k] = (Math.random() * 2 - 1) * HALF;
     s.y[k] = 25 + Math.random() * 90; s.life[k] = 2.5 + Math.random() * 3;
     s.age[k] = anyAge ? Math.random() * s.life[k] : 0;
+  },
+  // Rubber-band lines shown while a trail or road is being drawn
+  buildPreview: function () {
+    this.previews = [0, 1, 2].map(() => {
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(25 * 3), 3).setUsage(THREE.DynamicDrawUsage));
+      const ln = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: '#ffffff', depthTest: false, depthWrite: false, transparent: true }));
+      ln.frustumCulled = false; ln.renderOrder = 31; ln.visible = false; this.g.add(ln); return ln;
+    });
+  },
+  setPreview: function (k, a, b, color) {
+    const ln = this.previews[k];
+    if (!a || !b) { ln.visible = false; return; }
+    const pos = ln.geometry.attributes.position.array;
+    for (let i = 0; i < 25; i++) {
+      const x = a[0] + (b[0] - a[0]) * i / 24, z = a[1] + (b[1] - a[1]) * i / 24;
+      pos[3 * i] = x; pos[3 * i + 1] = heightAt(x, z) + 4; pos[3 * i + 2] = z;
+    }
+    ln.geometry.attributes.position.needsUpdate = true;
+    ln.material.color.set(color); ln.visible = true;
   },
   buildWind: function () {
     const sh = new THREE.Shape();
@@ -1776,7 +1849,7 @@ AFRAME.registerComponent('fire-world', {
     UNI.uTopo.value = table ? 0.2 : 0.05;
     UNI.uSpeck.value = table ? 0 : 1;
     UNI.uGridOff.value = HALF / DX + 0.5;
-    UNI.uGrid.value = !table ? 0 : Math.max(SIM.params.grid ? 0.4 : 0, 0.7 * clamp((v.zoom - 6) / 5, 0, 1));
+    UNI.uGrid.value = !table ? 0 : 0.7 * clamp((v.zoom - 6) / 5, 0, 1);     // the squares appear when you zoom right in
     // zoomed right in, show the squares crisply; otherwise blend them smoothly
     const crisp = table && v.zoom > 6;
     if (crisp !== this.crisp) {
@@ -1842,21 +1915,28 @@ AFRAME.registerComponent('floor-disc', {
 const TOOLS = {
   ignite: { label: 'Start fire', color: '#ff8a3d', r: 12,
             hint: 'Point at the land and pull the trigger to start a fire. Hold and sweep to light a line of fire.' },
-  trail:  { label: 'Fire trail', color: '#e6cfa3', r: 8,
-            hint: 'Hold the trigger and draw a dirt fire trail (5 m wide). It stops slow, low flames, but a head fire can jump it.' },
-  road:   { label: 'Road', color: '#c9ced6', r: 12,
-            hint: 'Hold the trigger and draw a sealed road (14 m wide). Flames need to be longer than that to cross; embers can still jump it.' },
+  trail:  { label: 'Fire trail', color: '#e6cfa3', r: 8, line: true,
+            hint: 'Dirt trail, 5 m wide. Pull the trigger at one end, hold, point at the other end and let go: it is drawn straight.' },
+  road:   { label: 'Road', color: '#c9ced6', r: 12, line: true,
+            hint: 'Sealed road, 14 m wide. Pull the trigger at one end, hold, point at the other end and let go: it is drawn straight.' },
   house:  { label: 'House', color: '#ffe9c9', r: 14,
-            hint: 'Pull the trigger to place a house with a small cleared yard. Hold and sweep to place a row.' },
-  clear:  { label: 'Clear ground', color: '#f0dfbf', r: 30,
+            hint: 'Pull the trigger to place a house with a small cleared yard. Hold and move slowly to add more, one at a time.' },
+  erase:  { label: 'Erase', color: '#ff9c9c', r: 30, brush: true,
+            hint: 'Hold the trigger and sweep to remove houses, trails, roads and cleared ground, leaving grass.' },
+  clear:  { label: 'Clear ground', color: '#f0dfbf', r: 30, brush: true,
             hint: 'Hold the trigger and sweep to clear all fuel from the ground, for example around houses.' },
-  forest: { label: 'Plant forest', color: '#7ee0a0', r: 60, hint: 'Hold the trigger and sweep to plant forest on unburnt ground.' },
-  grass:  { label: 'Sow grass', color: '#e3c878', r: 60, hint: 'Hold the trigger and sweep to turn unburnt ground into grassland.' },
-  raise:  { label: 'Raise ground', color: '#ffd166', r: 200, hint: 'Hold the trigger and sweep to build up hills.' },
-  lower:  { label: 'Lower ground', color: '#7cc4ff', r: 200, hint: 'Hold the trigger and sweep to dig valleys.' },
+  forest: { label: 'Plant forest', color: '#7ee0a0', r: 60, brush: true, hint: 'Hold the trigger and sweep to plant forest on unburnt ground.' },
+  grass:  { label: 'Sow grass', color: '#e3c878', r: 60, brush: true, hint: 'Hold the trigger and sweep to turn unburnt ground into grassland.' },
+  raise:  { label: 'Raise ground', color: '#ffd166', r: 150, brush: true, hint: 'Hold the trigger and sweep to build up hills.' },
+  lower:  { label: 'Lower ground', color: '#7cc4ff', r: 150, brush: true, hint: 'Hold the trigger and sweep to dig valleys.' },
   stand:  { label: 'Stand here', color: '#ffffff', r: 15,
             hint: 'Point at the land and pull the trigger to stand there, at full size. The View tab has a button to come back.' }
 };
+// Radius of a tool on the land (m). Brushes grow with the "Brush size" slider and with the size of the map.
+function toolRadius(name) {
+  const tl = TOOLS[name];
+  return tl.brush ? tl.r * SIM.params.brush * L / 3840 : tl.r;
+}
 const _cdir = new THREE.Vector3();
 function camYaw() {
   const sc = document.querySelector('a-scene');
@@ -1918,7 +1998,7 @@ AFRAME.registerComponent('terrain-tools', {
   },
   press: function (s) {
     const hit = s.hit, tool = SIM.tool;
-    s.last = -1; s.line = null; s.lastHouse = null;
+    s.last = -1; s.lineStart = null; s.lastHouse = null; s.smooth = null;
     if (s.kind === 'mouse') {
       if (tool === 'ignite' || tool === 'stand' || tool === 'house' || !hit) return;   // handled on mouse up
       const cam = document.querySelector('[camera]');
@@ -1927,10 +2007,18 @@ AFRAME.registerComponent('terrain-tools', {
     s.held = true;
     if (!hit) return;
     if (tool === 'stand') { enterGround(hit.x, hit.z); s.held = false; }
+    // a trail or road starts here (joining on to the end of one that is already there, if close)
+    if (TOOLS[tool].line) { s.lineStart = snapPoint(hit.x, hit.z, this.snapDist()); s.smooth = [hit.x, hit.z]; }
   },
   release: function (s) {
     if (!s.held) return;
-    s.held = false; s.line = null;
+    s.held = false;
+    // letting go finishes a trail or road: a straight line from where the trigger was pulled to here
+    if (s.lineStart && s.smooth && TOOLS[SIM.tool].line) {
+      const a = s.lineStart, b = snapPoint(s.smooth[0], s.smooth[1], this.snapDist());
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 25) addLine(SIM.tool, [a, b]);
+    }
+    s.lineStart = null; s.smooth = null;
     if (s.kind === 'mouse') {
       const cam = document.querySelector('[camera]');
       if (cam) cam.setAttribute('look-controls', 'enabled', true);
@@ -1945,28 +2033,30 @@ AFRAME.registerComponent('terrain-tools', {
         break;
       }
       case 'trail': case 'road': {
-        if (!s.line || s.line.type !== tool) s.line = addLine(tool, [[hit.x, hit.z]]);
-        else {
-          const p = s.line.pts[s.line.pts.length - 1];
-          if (Math.hypot(hit.x - p[0], hit.z - p[1]) > 14) extendLine(s.line, hit.x, hit.z);
-        }
+        // follow the pointer smoothly, so a shaky hand does not matter
+        if (!s.smooth) { s.smooth = [hit.x, hit.z]; if (!s.lineStart) s.lineStart = [hit.x, hit.z]; }
+        const k = 1 - Math.exp(-dt * 8);
+        s.smooth[0] += (hit.x - s.smooth[0]) * k; s.smooth[1] += (hit.z - s.smooth[1]) * k;
         break;
       }
       case 'house': {
-        const p = s.lastHouse;
-        if (!p || Math.hypot(hit.x - p[0], hit.z - p[1]) > 44) {
+        // one house at a time: at most one every 0.8 s, and not closer than 45 m to the last
+        const p = s.lastHouse, now = performance.now();
+        if (!p || (now - s.houseT > 800 && Math.hypot(hit.x - p[0], hit.z - p[1]) > 45)) {
           const rot = p ? Math.atan2(-(hit.z - p[1]), hit.x - p[0]) : 0;
-          if (addHouse(hit.x, hit.z, rot) || !p) s.lastHouse = [hit.x, hit.z];
+          if (addHouse(hit.x, hit.z, rot) || !p) { s.lastHouse = [hit.x, hit.z]; s.houseT = now; }
         }
         break;
       }
-      case 'clear': paintFuel(hit.x, hit.z, TOOLS.clear.r, NONE); break;
-      case 'forest': paintFuel(hit.x, hit.z, TOOLS.forest.r, FOREST); break;
-      case 'grass': paintFuel(hit.x, hit.z, TOOLS.grass.r, GRASS); break;
-      case 'raise': sculpt(hit.x, hit.z, TOOLS.raise.r, 110 * dt); break;
-      case 'lower': sculpt(hit.x, hit.z, TOOLS.lower.r, -110 * dt); break;
+      case 'erase': eraseAt(hit.x, hit.z, toolRadius('erase')); break;
+      case 'clear': paintFuel(hit.x, hit.z, toolRadius('clear'), NONE); break;
+      case 'forest': paintFuel(hit.x, hit.z, toolRadius('forest'), FOREST); break;
+      case 'grass': paintFuel(hit.x, hit.z, toolRadius('grass'), GRASS); break;
+      case 'raise': sculpt(hit.x, hit.z, toolRadius('raise'), 110 * dt); break;
+      case 'lower': sculpt(hit.x, hit.z, toolRadius('lower'), -110 * dt); break;
     }
   },
+  snapDist: function () { return Math.max(30, 0.025 / WORLD.obj.scale.x); },   // 2.5 cm on the tabletop
   tick: function (t, dtMs) {
     const comp = WORLD.comp; if (!comp) return;
     this.attach();
@@ -1977,8 +2067,9 @@ AFRAME.registerComponent('terrain-tools', {
       let hit = null;
       if (active) { const ray = this.ray(s); if (ray && !this.overUI(s)) hit = rayHitTerrain(ray); }
       s.hit = hit;
-      comp.setRing(k, hit, Math.max(tool.r, 0.012 / scale), tool.color);
+      comp.setRing(k, hit, Math.max(toolRadius(SIM.tool), 0.012 / scale), tool.color);
       if (s.held && hit) this.apply(s, hit, dt);
+      comp.setPreview(k, s.held && tool.line ? s.lineStart : null, s.smooth, tool.color);
     });
     // thumbsticks: read straight from the XR gamepads (more reliable than waiting for events)
     if (vr) this.pollGamepads();
@@ -2189,7 +2280,7 @@ AFRAME.registerComponent('grab-move', {
       else tg.rotation.y = Math.atan2(dx, dz);
       tg.position.copy(target);
       tg.updateMatrix();
-      tg.position.sub(this.offset.clone().applyQuaternion(tg.quaternion));
+      tg.position.sub(this.offset.clone().multiply(tg.scale).applyQuaternion(tg.quaternion));
     }
     const key = this.hover + '' + this.dragging;
     if (key === this.drawn) return;
@@ -2255,7 +2346,6 @@ AFRAME.registerComponent('ui-button', {
       case 'windchange': SIM.windChange = { at: SIM.started ? SIM.now - SIM.t0 : 0, dir: (p.windDir + 270) % 360 }; break;
       case 'timemap': p.timeMap = !p.timeMap; break;
       case 'arrows': p.arrows = !p.arrows; break;
-      case 'grid': p.grid = !p.grid; break;
       case 'night': p.night = !p.night; break;
       case 'streaks': p.streaks = !p.streaks; break;
       case 'diag': SIM.showDiag = !SIM.showDiag; break;
@@ -2293,7 +2383,6 @@ AFRAME.registerComponent('ui-button', {
       case 'windchange': return [SIM.windChange ? 'Wind change coming…' : 'Wind change  ↻', !!SIM.windChange];
       case 'timemap': return [`Fire map: ${onOff(p.timeMap)}`, p.timeMap];
       case 'arrows': return [`Spread arrows: ${onOff(p.arrows)}`, p.arrows];
-      case 'grid': return [`Grid lines: ${onOff(p.grid)}`, p.grid];
       case 'night': return [`Night: ${onOff(p.night)}`, p.night];
       case 'streaks': return [`Wind streaks: ${onOff(p.streaks)}`, p.streaks];
       case 'diag': return [`Diagnostics: ${onOff(SIM.showDiag)}`, SIM.showDiag];
@@ -2679,7 +2768,7 @@ AFRAME.registerComponent('auto-height', {
         <a-entity explain-title position="0 1.75 -1.9"></a-entity>
 
         <!-- Diagnostics panel (left) -->
-        <a-entity id="diag" show-if="flag: showDiag" position="-1.0 1.08 -0.65" rotation="-25 42 0">
+        <a-entity id="diag" show-if="flag: showDiag" position="-1.02 1.02 -0.8" rotation="-25 42 0" scale="0.72 0.72 0.72">
           <a-entity grab-move="target: #diag; label: Grab here to move panel; width: 0.5" position="0 0.53 0.002"></a-entity>
           <a-plane width="0.84" height="0.98" position="0 0 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
           <a-plane width="0.82" height="0.96" position="0 0 -0.002" material="shader: flat; color: #0b1320"></a-plane>
@@ -2687,7 +2776,7 @@ AFRAME.registerComponent('auto-height', {
         </a-entity>
 
         <!-- Control panel (right): four tabs, with the controls you always need along the bottom -->
-        <a-entity id="panel" show-if="mode: main" position="0.98 1.0 -0.6" rotation="-35 -40 0">
+        <a-entity id="panel" show-if="mode: main" position="1.02 0.95 -0.75" rotation="-35 -40 0" scale="0.78 0.78 0.78">
           <a-entity grab-move="target: #panel; label: Grab here to move panel; width: 0.6" position="0 0.52 0.002"></a-entity>
           <a-plane width="1.50" height="0.98" position="0 -0.01 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
           <a-plane width="1.48" height="0.96" position="0 -0.01 -0.002" material="shader: flat; color: #0b1320"></a-plane>
@@ -2732,16 +2821,19 @@ AFRAME.registerComponent('auto-height', {
             <a-entity ui-button="action: fuel; width: 0.345" position="-0.1775 0.225 0.002"></a-entity>
             <a-entity ui-button="action: built; width: 0.345" position="0.1775 0.225 0.002"></a-entity>
             <a-entity ui-button="action: mapsize; width: 0.345" position="0.5325 0.225 0.002"></a-entity>
-            <a-entity ui-label="text: TOOLS (pick one, then point at the land and hold the trigger); width: 1.1" position="-0.15 0.135 0.002"></a-entity>
-            <a-entity ui-button="action: tool:trail; width: 0.345" position="-0.5325 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: tool:road; width: 0.345" position="-0.1775 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: tool:house; width: 0.345" position="0.1775 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: tool:clear; width: 0.345" position="0.5325 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: tool:forest; width: 0.345" position="-0.5325 -0.035 0.002"></a-entity>
-            <a-entity ui-button="action: tool:grass; width: 0.345" position="-0.1775 -0.035 0.002"></a-entity>
-            <a-entity ui-button="action: tool:raise; width: 0.345" position="0.1775 -0.035 0.002"></a-entity>
-            <a-entity ui-button="action: tool:lower; width: 0.345" position="0.5325 -0.035 0.002"></a-entity>
-            <a-entity ui-label="text: Trails, roads, houses and cleared ground stay when you reset the fire.; width: 1.4; size: 19" position="0 -0.125 0.002"></a-entity>
+            <a-entity ui-label="text: TOOLS (pick one, then point at the land and use the trigger); width: 0.9" position="-0.25 0.135 0.002"></a-entity>
+            <a-entity ui-button="action: tool:trail; width: 0.275" position="-0.5675 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:road; width: 0.275" position="-0.2838 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:house; width: 0.275" position="0 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:erase; width: 0.275" position="0.2838 0.06 0.002"></a-entity>
+            <a-entity ui-slider="key: brush; min: 0.5; max: 4; step: 0.25; decimals: 2; label: Brush size; unit: ×; width: 0.26"
+                      position="0.5675 0.065 0.002"></a-entity>
+            <a-entity ui-button="action: tool:clear; width: 0.275" position="-0.5675 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:forest; width: 0.275" position="-0.2838 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:grass; width: 0.275" position="0 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:raise; width: 0.275" position="0.2838 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:lower; width: 0.275" position="0.5675 -0.035 0.002"></a-entity>
+            <a-entity ui-label="text: Trails and roads are drawn straight from where you pull the trigger to where you let go. Brush size sets the bottom row and Erase.; width: 1.4; size: 19" position="0 -0.125 0.002"></a-entity>
           </a-entity>
 
           <!-- View tab -->
@@ -2755,8 +2847,7 @@ AFRAME.registerComponent('auto-height', {
             <a-entity ui-label="text: SHOW ON THE MAP; width: 0.6" position="-0.40 0.135 0.002"></a-entity>
             <a-entity ui-button="action: timemap; width: 0.345" position="-0.5325 0.06 0.002"></a-entity>
             <a-entity ui-button="action: arrows; width: 0.345" position="-0.1775 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: grid; width: 0.345" position="0.1775 0.06 0.002"></a-entity>
-            <a-entity ui-button="action: streaks; width: 0.345" position="0.5325 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: streaks; width: 0.345" position="0.1775 0.06 0.002"></a-entity>
             <a-entity ui-label="text: The fire map draws a line every 10 minutes where the fire had reached. Spread arrows show how fast the fire edge is moving.; width: 1.4; size: 19" position="0 -0.03 0.002"></a-entity>
           </a-entity>
 
@@ -2771,7 +2862,7 @@ AFRAME.registerComponent('auto-height', {
         </a-entity>
 
         <!-- Explainer panel (shown only in explainer mode) -->
-        <a-entity id="explainer" show-if="mode: explain" position="0.98 1.0 -0.6" rotation="-35 -40 0">
+        <a-entity id="explainer" show-if="mode: explain" position="1.02 0.95 -0.75" rotation="-35 -40 0" scale="0.78 0.78 0.78">
           <a-entity grab-move="target: #explainer; label: Grab here to move panel; width: 0.6" position="0 0.60 0.002"></a-entity>
           <a-plane width="1.34" height="1.20" position="0 -0.03 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
           <a-plane width="1.32" height="1.18" position="0 -0.03 -0.002" material="shader: flat; color: #0b1320"></a-plane>
