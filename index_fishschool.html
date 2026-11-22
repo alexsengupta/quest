@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Fish School (VR)</title>
     <script src="https://aframe.io/releases/1.7.0/aframe.min.js"></script>
-    <script>
+    <script id="model3d">
 // ===================== MODEL (no graphics) =====================
 // 3D agent-based fish school. The same three rules as the 2D flocking app
 // (separation, alignment, cohesion), now in metres and seconds:
@@ -153,6 +153,7 @@ Model.prototype.arrange = function (layout, heading) {
 };
 function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
 
+Model.prototype.resetHerd = function () { this.herdC = null; };
 Model.prototype.scare = function (x, y, z) { this.scares.push({ x, y, z, life: 1.3 }); };
 
 // Keep every fish inside the square of side L centred on the viewer (horizontal wrap)
@@ -535,6 +536,8 @@ Model.prototype._catch = function (pr, i) {
 };
 // ===================== MODEL-END =====================
 
+    </script>
+    <script>
 // ===================== 2D MODEL =====================
 // The model from the 2D flocking app, unchanged (world units; one body length = 8 units; one step = one frame at 60 Hz).
 // Wrapped in its own namespace so it can sit beside the 3D model.
@@ -926,7 +929,7 @@ const PRESETS = {
 };
 const SIM = { model: null, preset: 'school', acc: 0, stepMs: 0, fps: 72, mode: 'ocean', panel: true, hands: [],
               start: { layout: 'random', heading: 'still' }, info: null };
-const MAXN = 1000;
+const MAXN = 2000, MAXP = 8;    // most fish and predators in the 3D ocean
 
 // 2D tank: same settings and presets as the original 2D app (world units; 8 units = one body length)
 const BL2 = 8;
@@ -952,7 +955,7 @@ function applyPreset(key) {
   ['sep', 'ali', 'coh', 'R', 'blind', 'turnDeg', 'preds'].forEach(k => { P[k] = pr[k]; });
   P.herd = pr.herd || 0; P.herdPreds = pr.herdPreds || 0;
   SIM.preset = key;
-  if (SIM.model) SIM.model.herdC = null;
+  if (SIM.model) SIM.model.resetHerd();
 }
 function applyPreset2(key) {
   const pr = PRESETS2[key];
@@ -1113,12 +1116,15 @@ function fishGeometry(len, back, belly, fin) {
 }
 
 // Instanced mesh whose tail beats in the vertex shader (one draw call for every fish)
-function swimmingMesh(geom, maxCount, len, freq, amp, emissive) {
+// shiny: Phong shading with a specular highlight, so fish flash silver as they turn towards the light
+function swimmingMesh(geom, maxCount, len, freq, amp, emissive, shiny) {
   const phase = new Float32Array(maxCount);
   for (let i = 0; i < maxCount; i++) phase[i] = Math.random() * 6.283;
   geom.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phase, 1));
   const uTime = { value: 0 };
-  const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide, emissive: emissive || '#000000' });
+  const opts = { vertexColors: true, side: THREE.DoubleSide, emissive: emissive || '#000000' };
+  const mat = shiny ? new THREE.MeshPhongMaterial(Object.assign(opts, { specular: '#8fa8b8', shininess: 45 }))
+                    : new THREE.MeshLambertMaterial(opts);
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uTime = uTime;
     sh.vertexShader = sh.vertexShader
@@ -1159,126 +1165,361 @@ const FISH_COLS = ['#2e3d45', '#f4f7f8', '#ffcf3f'];
 const PRED_COLS = ['#c4571f', '#ffd9a8', '#9a3b12'];
 const FISH2_COLS = ['#b9d3df', '#ffffff', '#ffcf3f'];   // tank fish are seen from above, so their backs are pale
 
-// ===================== COMPONENTS =====================
-const _v = new THREE.Vector3();
-function toStage(obj, out) {      // world position of obj, in the coordinates of #stage (the model's frame)
-  obj.getWorldPosition(out);
-  return SIM.stage ? SIM.stage.worldToLocal(out) : out;
+// ===================== RUNNING THE 3D MODEL IN A BACKGROUND THREAD =====================
+// The 3D model runs in a Web Worker so the headset's drawing thread never waits for it: that is what lets
+// the app handle up to 2000 fish. The page sends the settings, your head and hands each frame; the worker
+// steps the model at 30 steps per second and sends back positions, headings and the school measures.
+// If a worker cannot be started, the model simply runs on the page as before.
+
+// Runs inside the worker (its source is the 3D model's script plus this function)
+function simWorkerMain() {
+  let m = null, acc = 0, histT = -2;
+  onmessage = (e) => {
+    const d = e.data;
+    if (d.type === 'init') {
+      m = new Model(d.P); m.setCount(d.n); m.setPredators(d.preds); m.arrange(d.layout, d.heading);
+      send(0, true, 0); return;
+    }
+    if (!m) return;
+    if (d.type === 'cmd') {
+      m[d.name](...(d.args || []));
+      if (d.name === 'arrange' || d.name === 'scatter') { acc = 0; histT = -2; send(0, true, 0); }
+      return;
+    }
+    if (d.type === 'tick') {
+      Object.assign(m.p, d.P);
+      m.viewer.x = d.viewer[0]; m.viewer.y = d.viewer[1]; m.viewer.z = d.viewer[2];
+      m.hands = d.hands;
+      let changed = false;
+      if (m.n !== d.n) { m.setCount(d.n); changed = true; }
+      if (m.preds.length !== d.preds) { m.setPredators(d.preds); changed = true; }
+      acc += d.dt;
+      let k = 0, ms = 0;
+      while (acc >= FIX.dt && k < 4) { const t0 = performance.now(); m.step(); ms += performance.now() - t0; acc -= FIX.dt; k++; }
+      if (k === 4) acc = 0;                       // running behind: drop time rather than fall further behind
+      if (k || changed) send(k, changed && !k, k ? ms / k : 0); else postMessage({ type: 'idle' });
+    }
+  };
+  function send(steps, reset, ms) {
+    const n = m.n, np = m.preds.length, f = new Float32Array(n * 7 + np * 6);
+    for (let i = 0; i < n; i++) {
+      const o = i * 7;
+      f[o] = m.x[i]; f[o + 1] = m.y[i]; f[o + 2] = m.z[i]; f[o + 3] = m.vx[i]; f[o + 4] = m.vy[i]; f[o + 5] = m.vz[i]; f[o + 6] = m.fear[i];
+    }
+    m.preds.forEach((p, k) => { const o = n * 7 + k * 6; f[o] = p.x; f[o + 1] = p.y; f[o + 2] = p.z; f[o + 3] = p.vx; f[o + 4] = p.vy; f[o + 5] = p.vz; });
+    const last = m.hist.length ? m.hist[m.hist.length - 1][0] : -1;
+    const hist = last !== histT ? m.hist.slice() : null; histT = last;
+    postMessage({ type: 'state', steps, reset, ms, n, np, f,
+      st: { t: m.t, polar: m.polar, mill: m.mill, local: m.local, groups: m.groups, main: m.main,
+            catches: m.catches, herdN: m.herdN || 0, herdR: m.herdR || 0 }, hist }, [f.buffer]);
+  }
 }
 
-// Runs the model at a fixed 30 steps per second; drawing interpolates between steps
-AFRAME.registerComponent('sim-runner', {
-  init: function () {
-    applyPreset('school'); startModel();
-    SIM.model.arrange(SIM.start.layout, SIM.start.heading);   // fish start at rest, paused, until you press Start
-    P.paused = true;
-    SIM.stage = document.querySelector('#stage').object3D;
-    this.cam = new THREE.Vector3();
-  },
-  tick: function (t, dt) {
-    if (!dt) return;
-    const m = SIM.model, s = Math.min(dt / 1000, 0.1);
-    SIM.fps = SIM.fps * 0.95 + 0.05 * (1 / Math.max(s, 1e-3));
-    P.turn = P.turnDeg * Math.PI / 180;     // turning limit: largest turning rate (rad/s)
-    if (m.n !== P.n) m.setCount(P.n);
-    if (m.preds.length !== P.preds) m.setPredators(P.preds);
-    toStage(this.el.sceneEl.camera, this.cam);
-    m.viewer.x = this.cam.x; m.viewer.y = this.cam.y; m.viewer.z = this.cam.z;
-    if (P.paused || SIM.mode !== 'ocean') return;     // the ocean pauses while you use the tank
-    SIM.acc += s * P.speed;
-    let k = 0;
-    while (SIM.acc >= FIX.dt && k < 3) {
-      const t0 = performance.now();
-      m.step();
-      SIM.stepMs = SIM.stepMs * 0.9 + 0.1 * (performance.now() - t0);
-      SIM.acc -= FIX.dt; k++;
-    }
-    if (k === 3) SIM.acc = 0;     // running behind: drop time rather than spiral
+// Stands in for the model on the page: same fields the drawing and the panel read, commands passed on
+function ModelProxy(worker) {
+  this.w = worker; this.n = 0; this.t = 0; this.preds = []; this.hist = []; this.viewer = { x: 0, y: 1.6, z: 0 };
+  this.polar = this.mill = this.local = 0; this.groups = this.main = this.catches = this.herdN = this.herdR = 0;
+  this.tArrive = 0;
+  for (const k of ['x', 'y', 'z', 'px', 'py', 'pz', 'vx', 'vy', 'vz', 'fear']) this[k] = new Float32Array(MAXN);
+}
+ModelProxy.prototype.cmd = function (name, args) { this.w.postMessage({ type: 'cmd', name, args }); };
+ModelProxy.prototype.arrange = function (l, h) { this.t = 0; this.cmd('arrange', [l, h]); };
+ModelProxy.prototype.scatter = function () { this.t = 0; this.cmd('scatter'); };
+ModelProxy.prototype.scare = function (x, y, z) { this.cmd('scare', [x, y, z]); };
+ModelProxy.prototype.resetHerd = function () { this.cmd('resetHerd'); };
+ModelProxy.prototype.setCount = function () {};          // the count and predators travel with every tick
+ModelProxy.prototype.setPredators = function () {};
+ModelProxy.prototype.apply = function (d) {
+  const f = d.f, n = Math.min(d.n, MAXN);
+  for (let i = 0; i < n; i++) {
+    const o = i * 7, x = f[o], y = f[o + 1], z = f[o + 2];
+    // the previous positions are the ones we had; a jump (wrap-around or a replaced fish) is not interpolated
+    const fresh = d.reset || i >= this.n || Math.abs(x - this.x[i]) + Math.abs(z - this.z[i]) > 1.5;
+    this.px[i] = fresh ? x : this.x[i]; this.py[i] = fresh ? y : this.y[i]; this.pz[i] = fresh ? z : this.z[i];
+    this.x[i] = x; this.y[i] = y; this.z[i] = z;
+    this.vx[i] = f[o + 3]; this.vy[i] = f[o + 4]; this.vz[i] = f[o + 5]; this.fear[i] = f[o + 6];
   }
-});
-
-// Draws every fish and predator from the model, interpolated between model steps
-AFRAME.registerComponent('fish-school', {
-  init: function () {
-    const fish = swimmingMesh(fishGeometry(0.24, ...FISH_COLS), MAXN, 0.24, 16, 0.10, '#1a1a16');
-    this.fish = fish.mesh; this.fishT = fish.uTime;
-    this.fish.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 3), 3);
-    this.fish.instanceColor.setUsage(THREE.DynamicDrawUsage);
-    const rnd = mulberry32(7);
-    this.base = new Float32Array(MAXN * 3);
-    for (let i = 0; i < MAXN; i++) {   // slight individual variation in tint
-      const b = 0.85 + 0.25 * rnd();
-      this.base[i * 3] = b * (0.95 + 0.1 * rnd()); this.base[i * 3 + 1] = b; this.base[i * 3 + 2] = b * (1.0 + 0.08 * rnd());
-    }
-    const pred = swimmingMesh(fishGeometry(0.9, ...PRED_COLS), 4, 0.9, 5, 0.12, '#3a1406');
-    this.pred = pred.mesh; this.predT = pred.uTime;
-    this.el.object3D.add(this.fish); this.el.object3D.add(this.pred);
-  },
-  tick: function (t) {
-    const m = SIM.model; if (!m) return;
-    this.el.object3D.visible = SIM.mode === 'ocean';
-    if (SIM.mode !== 'ocean') return;
-    const a = P.paused ? 1 : clamp(SIM.acc / FIX.dt, 0, 1);
-    this.clock = (this.clock || 0) + (P.paused || SIM.mode !== 'ocean' || !this.lastT ? 0 : Math.min(t - this.lastT, 100) / 1000 * P.speed);
-    this.lastT = t;
-    this.fishT.value = this.predT.value = this.clock;
-    const arr = this.fish.instanceMatrix.array, col = this.fish.instanceColor.array, base = this.base;
-    const n = Math.min(m.n, MAXN);
-    for (let i = 0; i < n; i++) {
-      const x = m.px[i] + (m.x[i] - m.px[i]) * a, y = m.py[i] + (m.y[i] - m.py[i]) * a, z = m.pz[i] + (m.z[i] - m.pz[i]) * a;
-      writePose(arr, i, x, y, z, m.vx[i], m.vy[i], m.vz[i]);
-      const f = m.fear[i], o = i * 3;      // alarmed fish flash silver
-      col[o] = base[o] + (1.6 - base[o]) * f; col[o + 1] = base[o + 1] + (1.6 - base[o + 1]) * f; col[o + 2] = base[o + 2] + (1.6 - base[o + 2]) * f;
-    }
-    this.fish.count = n;
-    this.fish.instanceMatrix.needsUpdate = true; this.fish.instanceColor.needsUpdate = true;
-    const pa = this.pred.instanceMatrix.array;
-    m.preds.forEach((p, k) => writePose(pa, k, p.px + (p.x - p.px) * a, p.py + (p.y - p.py) * a, p.pz + (p.z - p.pz) * a, p.vx, p.vy, p.vz));
-    this.pred.count = m.preds.length;
-    this.pred.instanceMatrix.needsUpdate = true;
+  this.n = n;
+  const preds = [];
+  for (let k = 0; k < d.np; k++) {
+    const o = d.n * 7 + k * 6, old = this.preds[k];
+    const p = { x: f[o], y: f[o + 1], z: f[o + 2], vx: f[o + 3], vy: f[o + 4], vz: f[o + 5] };
+    const fresh = d.reset || !old || Math.abs(p.x - old.x) + Math.abs(p.z - old.z) > 2;
+    p.px = fresh ? p.x : old.x; p.py = fresh ? p.y : old.y; p.pz = fresh ? p.z : old.z;
+    preds.push(p);
   }
-});
+  this.preds = preds;
+  Object.assign(this, d.st);
+  if (d.hist) this.hist = d.hist;
+  this.tArrive = performance.now();
+};
 
-// Underwater surroundings: seabed, rocks, the surface overhead, light shafts and drifting particles
+// Starts the worker; returns false if this browser cannot run one here
+function startWorker() {
+  try {
+    const src = document.getElementById('model3d').textContent + '\n(' + simWorkerMain.toString() + ')();';
+    const w = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    const proxy = new ModelProxy(w);
+    w.onmessage = (e) => {
+      SIM.waiting = false;
+      const d = e.data;
+      if (d.type === 'state') {
+        proxy.apply(d);
+        if (d.steps) SIM.stepMs = SIM.stepMs * 0.8 + 0.2 * d.ms;
+      }
+    };
+    w.onerror = (e) => {      // fall back to running on the page
+      console.error('Simulation worker failed, running on the page instead', e.message);
+      SIM.worker = null; startModel(); SIM.model.arrange(SIM.start.layout, SIM.start.heading);
+    };
+    w.postMessage({ type: 'init', P: simParams(), n: P.n, preds: P.preds, layout: SIM.start.layout, heading: SIM.start.heading });
+    SIM.worker = w; SIM.model = proxy; SIM.waiting = true; SIM.pendDt = 0;
+    return true;
+  } catch (err) {
+    console.error('No simulation worker:', err);
+    return false;
+  }
+}
+// The settings the model reads (plain values only, so they can be posted)
+function simParams() {
+  return { sep: P.sep, ali: P.ali, coh: P.coh, R: P.R, Rsep: P.Rsep, blind: P.blind, turn: P.turnDeg * Math.PI / 180,
+           herd: P.herd, herdPreds: P.herdPreds };
+}
+
+// ===================== SCENERY =====================
+// Everything that does not swim: seabed, rocks, seagrass, kelp, the surface overhead, light shafts and drifting
+// particles. Movement (swaying weed, caustics, surface ripples) is done in the shaders, so it costs the
+// processor nothing per frame.
+const SCENE_T = { value: 0 };            // shared clock for all scenery shaders (s)
+const CAUSTICS = { value: 1 };           // caustics on (1) or off (0)
+
+// Gentle seabed relief: low dunes, sand ripples, and a floor that rises slowly into the distance
+function seabedHeight(x, z) {
+  const r = Math.hypot(x, z);
+  let h = 0.14 * Math.sin(x * 0.33 + 1.3) * Math.sin(z * 0.27 + 0.4) + 0.07 * Math.sin(x * 0.9 + z * 0.6 + 2.0)
+        + 0.035 * Math.sin(x * 2.1 - z * 1.7);
+  h += 0.012 * Math.sin((x * 0.8 + z * 0.6) * 7.0 + 0.6 * Math.sin(z * 0.5));     // ripples
+  return h + Math.max(0, r - 13) * 0.07 - 0.06;
+}
+// Cheap smooth pseudo-noise in 3D (sums of sines), for rock shapes and colour patches
+function noise3(x, y, z, s) {
+  return (Math.sin(x * 1.7 + s) * Math.sin(y * 2.3 + s * 1.3) * Math.sin(z * 1.9 + s * 0.7)
+        + 0.5 * Math.sin(x * 3.7 - z * 2.9 + s * 2.1) * Math.sin(y * 4.1 + s)
+        + 0.25 * Math.sin(x * 7.3 + y * 6.1 - z * 5.3 + s * 3.3));
+}
+
+// Adds moving caustics (the bright net of light focused by surface waves) to a Lambert material,
+// strongest on surfaces that face upwards
+function addCaustics(mat, strength) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = SCENE_T; sh.uniforms.uCaus = CAUSTICS;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying vec3 vWPos;\nvarying float vUp;')
+      .replace('#include <fog_vertex>', `#include <fog_vertex>
+        vWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+        vUp = normalize(mat3(modelMatrix) * objectNormal).y;`);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+        varying vec3 vWPos; varying float vUp; uniform float uTime; uniform float uCaus;
+        float caustic(vec2 p, float t) {
+          float c = sin(p.x * 1.9 + t * 0.9 + 1.7 * sin(p.y * 1.3 + t * 0.6)) + sin(p.y * 2.1 - t * 0.8 + 1.5 * sin(p.x * 1.1 - t * 0.7));
+          return pow(clamp(1.0 - abs(c) * 0.6, 0.0, 1.0), 7.0);
+        }`)
+      .replace('#include <opaque_fragment>', `
+        float cst = caustic(vWPos.xz * 1.7, uTime) + 0.7 * caustic(vWPos.xz * 3.1 + 7.0, uTime * 1.3);
+        outgoingLight += vec3(0.75, 0.95, 1.0) * cst * ${strength.toFixed(2)} * uCaus * clamp(vUp, 0.0, 1.0);
+        #include <opaque_fragment>`);
+  };
+  return mat;
+}
+
+// Material for swaying blades (seagrass, kelp): each blade bends with the swell, more towards its tip.
+// bend: how far a blade's tip moves (m per m of height); speed: swell frequency
+function swayMaterial(bend, speed) {
+  const mat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uTime = SCENE_T;
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nuniform float uTime;')
+      .replace('#include <project_vertex>', `
+        vec4 mvPosition = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          mvPosition = instanceMatrix * mvPosition;
+          vec3 ip = instanceMatrix[3].xyz;
+          float hgt = length(instanceMatrix[1].xyz);
+        #else
+          vec3 ip = vec3(0.0); float hgt = 1.0;
+        #endif
+        float hh = position.y * position.y * hgt;
+        float t = uTime * ${speed.toFixed(2)};
+        float sw = sin(t + ip.x * 0.45 + ip.z * 0.3) + 0.3 * sin(t * 2.3 + ip.z * 1.7 + position.y * 2.0);
+        mvPosition.x += (0.35 + 0.65 * sw) * ${bend.toFixed(3)} * hh;      // the swell, plus a steady lean with the current
+        mvPosition.z += 0.45 * sin(t * 0.8 + ip.x * 0.7) * ${bend.toFixed(3)} * hh;
+        mvPosition.y -= 0.25 * abs(sw) * ${bend.toFixed(3)} * hh * 0.5;    // bending blades droop a little
+        mvPosition = modelViewMatrix * mvPosition;
+        gl_Position = projectionMatrix * mvPosition;`);
+  };
+  return mat;
+}
+
+// A tapered blade of unit height, gently curved, coloured from base to tip
+function bladeGeometry(w0, w1, segs, cBase, cTip, curve) {
+  const pos = [], col = [], idx = [], a = new THREE.Color(cBase), b = new THREE.Color(cTip);
+  for (let k = 0; k <= segs; k++) {
+    const h = k / segs, w = (w0 + (w1 - w0) * h) / 2, z = curve * h * h, c = a.clone().lerp(b, h);
+    pos.push(-w, h, z, w, h, z); col.push(c.r, c.g, c.b, c.r, c.g, c.b);
+    if (k < segs) { const i = k * 2; idx.push(i, i + 1, i + 2, i + 1, i + 3, i + 2); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+
+// A lumpy rock: a sphere pushed in and out by noise, flattened underneath, with weathered colours
+function rockGeometry(seed) {
+  const g = new THREE.SphereGeometry(1, 22, 14), p = g.attributes.position, col = [];
+  const base = new THREE.Color('#5f675f'), dark = new THREE.Color('#353c3a'), algae = new THREE.Color('#5d7a45'),
+        pink = new THREE.Color('#b47888'), tmp = new THREE.Color();
+  for (let i = 0; i < p.count; i++) {
+    let x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const n = noise3(x * 1.3, y * 1.3, z * 1.3, seed);
+    const r = 1 + 0.22 * n + 0.06 * noise3(x * 4, y * 4, z * 4, seed + 5);
+    x *= r; y *= r; z *= r;
+    if (y < -0.15) y = -0.15 + (y + 0.15) * 0.25;          // flat underneath, so it sits on the sand
+    p.setXYZ(i, x, y, z);
+    tmp.copy(base).lerp(dark, clamp(0.5 - n * 0.8, 0, 1));    // hollows are darker
+    const up = clamp(y / r, 0, 1);
+    tmp.lerp(algae, clamp(up * 1.4 - 0.2 + 0.3 * noise3(x * 3, y, z * 3, seed + 9), 0, 0.75));   // algae on top
+    if (noise3(x * 2.5, y * 2.5, z * 2.5, seed + 17) > 0.75) tmp.lerp(pink, 0.6);                  // encrusting patches
+    col.push(tmp.r, tmp.g, tmp.b);
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
+// Soft vertical light-shaft texture: bright at the top, fading with depth and towards the edges
+function shaftTexture() {
+  const c = document.createElement('canvas'); c.width = 64; c.height = 256;
+  const x = c.getContext('2d'), img = x.createImageData(64, 256);
+  for (let j = 0; j < 256; j++) for (let i = 0; i < 64; i++) {
+    const u = (i - 31.5) / 32, v = j / 255, a = Math.exp(-u * u * 5) * Math.pow(1 - v, 1.6);
+    const o = (j * 64 + i) * 4; img.data[o] = img.data[o + 1] = img.data[o + 2] = 255; img.data[o + 3] = Math.round(255 * a);
+  }
+  x.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
 AFRAME.registerComponent('seascape', {
   init: function () {
     const o = this.el.object3D, rnd = mulberry32(11);
-    const bed = new THREE.Mesh(new THREE.PlaneGeometry(80, 80), new THREE.MeshLambertMaterial({ color: '#7c8a6a' }));
-    bed.rotation.x = -Math.PI / 2; o.add(bed);
-    // sand ripples as faint darker rings for depth cues
-    const rockMat = new THREE.MeshLambertMaterial({ color: '#5d6b62', flatShading: true });
-    for (let k = 0; k < 45; k++) {
-      const r = 3 + rnd() * 18, a = rnd() * Math.PI * 2, s = 0.2 + rnd() * 0.9;
-      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(s, 0), rockMat);
-      rock.position.set(Math.cos(a) * r, s * 0.3, Math.sin(a) * r);
-      rock.scale.set(1 + rnd(), 0.5 + rnd() * 0.6, 1 + rnd());
-      rock.rotation.set(rnd() * 3, rnd() * 3, rnd() * 3);
-      o.add(rock);
+
+    // seabed: sand with relief and colour variation, caustics playing over it
+    const bg = new THREE.PlaneGeometry(80, 80, 140, 140); bg.rotateX(-Math.PI / 2);
+    const bp = bg.attributes.position, bcol = [], sand = new THREE.Color('#8f957a'), sand2 = new THREE.Color('#6f7a64'), c = new THREE.Color();
+    for (let i = 0; i < bp.count; i++) {
+      const x = bp.getX(i), z = bp.getZ(i);
+      bp.setY(i, seabedHeight(x, z));
+      c.copy(sand).lerp(sand2, clamp(0.5 + 0.5 * noise3(x * 0.25, 0.3, z * 0.25, 3), 0, 1) * 0.8);
+      bcol.push(c.r, c.g, c.b);
     }
-    const weedMat = new THREE.MeshLambertMaterial({ color: '#3f6b4a', side: THREE.DoubleSide });
-    this.weeds = [];
-    for (let k = 0; k < 70; k++) {
-      const r = 2.5 + rnd() * 16, a = rnd() * Math.PI * 2, h = 0.4 + rnd() * 1.4;
-      const g = new THREE.PlaneGeometry(0.08, h, 1, 4); g.translate(0, h / 2, 0);
-      const w = new THREE.Mesh(g, weedMat);
-      w.position.set(Math.cos(a) * r, 0, Math.sin(a) * r); w.rotation.y = rnd() * 3;
-      w.userData.ph = rnd() * 6; o.add(w); this.weeds.push(w);
+    bg.setAttribute('color', new THREE.Float32BufferAttribute(bcol, 3));
+    bg.computeVertexNormals();
+    o.add(new THREE.Mesh(bg, addCaustics(new THREE.MeshLambertMaterial({ vertexColors: true }), 0.32)));
+
+    // rocks: a few boulder groups and scattered stones (five shapes, reused at different sizes)
+    const shapes = [1, 2, 3, 4, 5].map(s => rockGeometry(s * 1.7));
+    const rockMat = addCaustics(new THREE.MeshLambertMaterial({ vertexColors: true }), 0.25);
+    const addRock = (x, z, s, k) => {
+      const m = new THREE.Mesh(shapes[k % 5], rockMat);
+      m.scale.set(s * (0.8 + 0.5 * rnd()), s * (0.55 + 0.4 * rnd()), s * (0.8 + 0.5 * rnd()));
+      m.rotation.y = rnd() * 6.3;
+      m.position.set(x, seabedHeight(x, z) - 0.05 * s, z);
+      o.add(m);
+    };
+    for (let g = 0; g < 9; g++) {                      // boulder groups
+      const r = 4 + rnd() * 15, a = rnd() * 6.3, cx = Math.cos(a) * r, cz = Math.sin(a) * r;
+      const n = 2 + Math.floor(rnd() * 4);
+      for (let k = 0; k < n; k++) addRock(cx + (rnd() - 0.5) * 2.2, cz + (rnd() - 0.5) * 2.2, 0.3 + rnd() * 0.9, g * 3 + k);
     }
-    const surf = new THREE.Mesh(new THREE.PlaneGeometry(80, 80),
-      new THREE.MeshBasicMaterial({ color: '#8fd2ff', transparent: true, opacity: 0.55, side: THREE.DoubleSide }));
-    surf.rotation.x = Math.PI / 2; surf.position.y = 6.6; o.add(surf);
-    // light shafts from the surface
+    for (let k = 0; k < 40; k++) { const r = 2 + rnd() * 20, a = rnd() * 6.3; addRock(Math.cos(a) * r, Math.sin(a) * r, 0.06 + rnd() * 0.18, k); }
+
+    // seagrass meadows: about 2000 blades in patches, drawn in one go
+    const grass = new THREE.InstancedMesh(bladeGeometry(0.05, 0.008, 6, '#1d3a22', '#86ad4f', 0.08), swayMaterial(0.32, 1.1), 2200);
+    const M = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler(), v = new THREE.Vector3(), sc = new THREE.Vector3();
+    let n = 0;
+    grass.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(2200 * 3), 3);
+    for (let p = 0; p < 30 && n < 2200; p++) {
+      const r = 2.2 + rnd() * 17, a = rnd() * 6.3, cx = Math.cos(a) * r, cz = Math.sin(a) * r, rad = 0.6 + rnd() * 1.6;
+      const cnt = Math.floor(rad * rad * 45);
+      for (let k = 0; k < cnt && n < 2200; k++) {
+        const ra = rad * Math.sqrt(rnd()), aa = rnd() * 6.3, x = cx + Math.cos(aa) * ra, z = cz + Math.sin(aa) * ra;
+        const h = (0.25 + rnd() * 0.75) * (1 - 0.5 * ra / rad);        // shorter towards the edge of a patch
+        e.set((rnd() - 0.5) * 0.25, rnd() * 6.3, (rnd() - 0.5) * 0.25); q.setFromEuler(e);
+        M.compose(v.set(x, seabedHeight(x, z) - 0.02, z), q, sc.set(1, h, 1));
+        grass.setMatrixAt(n, M);
+        const t = 0.75 + 0.4 * rnd(); grass.instanceColor.setXYZ(n, t, t * (0.95 + 0.1 * rnd()), t * 0.9);
+        n++;
+      }
+    }
+    grass.count = n; grass.frustumCulled = false; o.add(grass); this.grass = grass;
+
+    // kelp in the distance: tall swaying fronds, seen as silhouettes in the haze
+    const kelp = new THREE.InstancedMesh(bladeGeometry(0.16, 0.05, 14, '#3b3a1f', '#7d7a3a', 0.25), swayMaterial(0.12, 0.6), 160);
+    n = 0;
+    for (let p = 0; p < 16; p++) {
+      const r = 11 + rnd() * 10, a = rnd() * 6.3, cx = Math.cos(a) * r, cz = Math.sin(a) * r;
+      for (let k = 0; k < 8; k++) {
+        const x = cx + (rnd() - 0.5) * 0.8, z = cz + (rnd() - 0.5) * 0.8, h = 3 + rnd() * 3.2;
+        e.set((rnd() - 0.5) * 0.15, rnd() * 6.3, (rnd() - 0.5) * 0.15); q.setFromEuler(e);
+        M.compose(v.set(x, seabedHeight(x, z) - 0.05, z), q, sc.set(1, h, 1));
+        kelp.setMatrixAt(n++, M);
+      }
+    }
+    kelp.count = n; kelp.frustumCulled = false; o.add(kelp); this.kelp = kelp;
+
+    // the surface overhead: rippling, brightest straight above you (the "window" to the sky)
+    const sg = new THREE.PlaneGeometry(90, 90, 90, 90); sg.rotateX(Math.PI / 2);
+    const smat = new THREE.MeshBasicMaterial({ color: '#7cc4e8', side: THREE.DoubleSide });
+    smat.onBeforeCompile = (sh) => {
+      sh.uniforms.uTime = SCENE_T;
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nuniform float uTime;\nvarying vec3 vWPos;')
+        .replace('#include <begin_vertex>', `#include <begin_vertex>
+          transformed.y += 0.12 * sin(position.x * 0.7 + uTime * 0.9) * sin(position.z * 0.6 - uTime * 0.7)
+                         + 0.05 * sin(position.x * 1.9 - position.z * 1.4 + uTime * 1.6);`)
+        .replace('#include <fog_vertex>', '#include <fog_vertex>\nvWPos = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      sh.fragmentShader = sh.fragmentShader
+        .replace('#include <common>', `#include <common>
+          uniform float uTime; varying vec3 vWPos;`)
+        .replace('#include <opaque_fragment>', `
+          float sh1 = sin(vWPos.x * 2.3 + uTime * 1.4 + 2.0 * sin(vWPos.z * 1.1 + uTime)) * sin(vWPos.z * 2.7 - uTime * 1.1);
+          vec2 d = vWPos.xz - cameraPosition.xz;
+          float win = exp(-dot(d, d) / 30.0);
+          outgoingLight = outgoingLight * (0.75 + 0.25 * sh1) + vec3(0.55, 0.75, 0.85) * win * (0.6 + 0.4 * sh1);
+          #include <opaque_fragment>`);
+    };
+    const surf = new THREE.Mesh(sg, smat); surf.position.y = 6.6; o.add(surf);
+
+    // light shafts from the surface: soft-edged, fading with depth, slowly swaying and flickering
     this.shafts = [];
-    const shaftMat = new THREE.MeshBasicMaterial({ color: '#bfe8ff', transparent: true, opacity: 0.022, depthWrite: false,
-                                                  blending: THREE.AdditiveBlending, side: THREE.DoubleSide });
-    for (let k = 0; k < 14; k++) {
-      const r = 3 + rnd() * 11, a = rnd() * Math.PI * 2, w = 0.25 + rnd() * 0.6;
-      const g = new THREE.CylinderGeometry(w * 0.6, w * 1.4, 7, 10, 1, true); g.translate(0, -3.5, 0);
-      const sh = new THREE.Mesh(g, shaftMat);
-      sh.position.set(Math.cos(a) * r, 6.6, Math.sin(a) * r);
-      sh.rotation.z = 0.18; sh.userData.ph = rnd() * 6;
-      o.add(sh); this.shafts.push(sh);
+    const stex = shaftTexture();
+    for (let k = 0; k < 16; k++) {
+      const r = 2.5 + rnd() * 13, a = rnd() * 6.3, w = 0.6 + rnd() * 1.4;
+      const mat = new THREE.MeshBasicMaterial({ map: stex, color: '#cfefff', transparent: true, opacity: 0.12, depthWrite: false,
+                                                blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false });
+      const grp = new THREE.Group();
+      for (const ry of [0, Math.PI / 2]) {               // two crossed planes look like a column from any side
+        const pl = new THREE.Mesh(new THREE.PlaneGeometry(w, 7.5), mat); pl.position.y = -3.75; pl.rotation.y = ry; grp.add(pl);
+      }
+      grp.position.set(Math.cos(a) * r, 6.6, Math.sin(a) * r);
+      grp.rotation.z = 0.16; grp.userData = { ph: rnd() * 6.3, mat, base: 0.08 + 0.08 * rnd() };
+      o.add(grp); this.shafts.push(grp);
     }
+
     // marine snow: drifting specks that show your own movement through the water
     const N = 2500, pos = new Float32Array(N * 3);
     for (let i = 0; i < N; i++) { pos[i * 3] = (rnd() - 0.5) * 24; pos[i * 3 + 1] = rnd() * 6.5; pos[i * 3 + 2] = (rnd() - 0.5) * 24; }
@@ -1291,10 +1532,22 @@ AFRAME.registerComponent('seascape', {
                                                                transparent: true, opacity: 0.8, depthWrite: false }));
     o.add(this.snow);
   },
+  // Simple scenery (for a steadier frame rate): no seagrass, kelp, light shafts or caustics
+  setDetail: function (rich) {
+    this.grass.visible = this.kelp.visible = rich;
+    for (const sh of this.shafts) sh.visible = rich;
+    CAUSTICS.value = rich ? 1 : 0;
+  },
   tick: function (t, dt) {
     const s = t / 1000;
-    for (const w of this.weeds) w.rotation.z = 0.15 * Math.sin(s * 0.8 + w.userData.ph);
-    for (const sh of this.shafts) sh.rotation.x = 0.06 * Math.sin(s * 0.25 + sh.userData.ph);
+    SCENE_T.value = s;
+    const rich = SIM.scenery !== 'simple';
+    if (rich !== this.rich) { this.rich = rich; this.setDetail(rich); }
+    for (const sh of this.shafts) {
+      const u = sh.userData;
+      sh.rotation.x = 0.05 * Math.sin(s * 0.22 + u.ph);
+      u.mat.opacity = u.base * (0.7 + 0.3 * Math.sin(s * 0.5 + u.ph * 3));
+    }
     if (!dt) return;
     const p = this.snow.geometry.attributes.position.array, d = Math.min(dt, 100) / 1000;
     for (let i = 0; i < p.length; i += 3) {
@@ -1303,6 +1556,100 @@ AFRAME.registerComponent('seascape', {
       if (p[i] > 12) p[i] -= 24;
     }
     this.snow.geometry.attributes.position.needsUpdate = true;
+  }
+});
+
+// ===================== COMPONENTS =====================
+const _v = new THREE.Vector3();
+function toStage(obj, out) {      // world position of obj, in the coordinates of #stage (the model's frame)
+  obj.getWorldPosition(out);
+  return SIM.stage ? SIM.stage.worldToLocal(out) : out;
+}
+
+// Runs the model at a fixed 30 steps per second (in the worker if possible); drawing interpolates between steps
+AFRAME.registerComponent('sim-runner', {
+  init: function () {
+    applyPreset('school');
+    P.paused = true;                       // fish start at rest, paused, until you press Start
+    SIM.stage = document.querySelector('#stage').object3D;
+    if (!startWorker()) { startModel(); SIM.model.arrange(SIM.start.layout, SIM.start.heading); }
+    this.cam = new THREE.Vector3();
+  },
+  tick: function (t, dt) {
+    if (!dt) return;
+    const m = SIM.model, s = Math.min(dt / 1000, 0.1);
+    SIM.fps = SIM.fps * 0.95 + 0.05 * (1 / Math.max(s, 1e-3));
+    P.turn = P.turnDeg * Math.PI / 180;     // turning limit: largest turning rate (rad/s)
+    toStage(this.el.sceneEl.camera, this.cam);
+    const running = !P.paused && SIM.mode === 'ocean';     // the ocean pauses while you use the tank
+    if (SIM.worker) {
+      SIM.pendDt += running ? s * P.speed : 0;
+      if (!SIM.waiting) {      // one message in flight at a time, so the worker never builds a backlog
+        SIM.worker.postMessage({ type: 'tick', dt: SIM.pendDt, P: simParams(), n: P.n, preds: P.preds,
+          viewer: [this.cam.x, this.cam.y, this.cam.z], hands: SIM.hands.map(h => ({ x: h.x, y: h.y, z: h.z, on: h.on })) });
+        SIM.waiting = true; SIM.pendDt = 0;
+      }
+      SIM.alpha = running ? clamp((performance.now() - m.tArrive) / (FIX.dt * 1000 / P.speed), 0, 1) : 1;
+      return;
+    }
+    if (m.n !== P.n) m.setCount(P.n);
+    if (m.preds.length !== P.preds) m.setPredators(P.preds);
+    m.viewer.x = this.cam.x; m.viewer.y = this.cam.y; m.viewer.z = this.cam.z;
+    SIM.alpha = running ? clamp(SIM.acc / FIX.dt, 0, 1) : 1;
+    if (!running) return;
+    SIM.acc += s * P.speed;
+    let k = 0;
+    while (SIM.acc >= FIX.dt && k < 3) {
+      const t0 = performance.now();
+      m.step();
+      SIM.stepMs = SIM.stepMs * 0.9 + 0.1 * (performance.now() - t0);
+      SIM.acc -= FIX.dt; k++;
+    }
+    if (k === 3) SIM.acc = 0;     // running behind: drop time rather than spiral
+    SIM.alpha = clamp(SIM.acc / FIX.dt, 0, 1);
+  }
+});
+
+// Draws every fish and predator from the model, interpolated between model steps
+AFRAME.registerComponent('fish-school', {
+  init: function () {
+    const fish = swimmingMesh(fishGeometry(0.24, ...FISH_COLS), MAXN, 0.24, 16, 0.10, '#1a1a16', true);
+    this.fish = fish.mesh; this.fishT = fish.uTime;
+    this.fish.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 3), 3);
+    this.fish.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    const rnd = mulberry32(7);
+    this.base = new Float32Array(MAXN * 3); this.size = new Float32Array(MAXN);
+    for (let i = 0; i < MAXN; i++) {   // individual variation in tint and size (about ±12%)
+      const b = 0.85 + 0.25 * rnd();
+      this.base[i * 3] = b * (0.95 + 0.1 * rnd()); this.base[i * 3 + 1] = b; this.base[i * 3 + 2] = b * (1.0 + 0.08 * rnd());
+      this.size[i] = 0.88 + 0.24 * rnd();
+    }
+    const pred = swimmingMesh(fishGeometry(0.9, ...PRED_COLS), MAXP, 0.9, 5, 0.12, '#3a1406', true);
+    this.pred = pred.mesh; this.predT = pred.uTime;
+    this.el.object3D.add(this.fish); this.el.object3D.add(this.pred);
+  },
+  tick: function (t) {
+    const m = SIM.model; if (!m) return;
+    this.el.object3D.visible = SIM.mode === 'ocean';
+    if (SIM.mode !== 'ocean') return;
+    const a = SIM.alpha === undefined ? 1 : SIM.alpha;
+    this.clock = (this.clock || 0) + (P.paused || !this.lastT ? 0 : Math.min(t - this.lastT, 100) / 1000 * P.speed);
+    this.lastT = t;
+    this.fishT.value = this.predT.value = this.clock;
+    const arr = this.fish.instanceMatrix.array, col = this.fish.instanceColor.array, base = this.base, size = this.size;
+    const n = Math.min(m.n, MAXN);
+    for (let i = 0; i < n; i++) {
+      const x = m.px[i] + (m.x[i] - m.px[i]) * a, y = m.py[i] + (m.y[i] - m.py[i]) * a, z = m.pz[i] + (m.z[i] - m.pz[i]) * a;
+      writePose(arr, i, x, y, z, m.vx[i], m.vy[i], m.vz[i], size[i]);
+      const f = m.fear[i], o = i * 3;      // alarmed fish flash silver
+      col[o] = base[o] + (1.6 - base[o]) * f; col[o + 1] = base[o + 1] + (1.6 - base[o + 1]) * f; col[o + 2] = base[o + 2] + (1.6 - base[o + 2]) * f;
+    }
+    this.fish.count = n;
+    this.fish.instanceMatrix.needsUpdate = true; this.fish.instanceColor.needsUpdate = true;
+    const pa = this.pred.instanceMatrix.array, np = Math.min(m.preds.length, MAXP);
+    for (let k = 0; k < np; k++) { const p = m.preds[k]; writePose(pa, k, p.px + (p.x - p.px) * a, p.py + (p.y - p.py) * a, p.pz + (p.z - p.pz) * a, p.vx, p.vy, p.vz); }
+    this.pred.count = np;
+    this.pred.instanceMatrix.needsUpdate = true;
   }
 });
 
@@ -1603,6 +1950,7 @@ const BUTTONS = {
   restart3:['↺  Restart', () => { SIM.model.arrange(SIM.start.layout, SIM.start.heading); SIM.acc = 0; P.paused = true; }],
   hide:    ['Hide panel', () => { SIM.panel = false; }],
   toTank:  ['2D tank  ▶', () => setMode('tank')],
+  scenery: [() => 'Scenery: ' + (SIM.scenery === 'simple' ? 'Simple' : 'Full'), () => { SIM.scenery = SIM.scenery === 'simple' ? 'full' : 'simple'; }],
   // tank view
   pause2:  [() => P2.paused ? (SIM2.model.t === 0 ? '▶  Start' : '▶  Resume') : '❚❚  Pause', () => { P2.paused = !P2.paused; }, () => P2.paused],
   lay2:    [() => 'Start: ' + LAYOUTS[SIM2.start.layout], () => { SIM2.start.layout = cycle(LAYOUTS, SIM2.start.layout); }],
@@ -2292,8 +2640,8 @@ AFRAME.registerComponent('explain-display', {
           <a-entity ui-slider="key: R; min: 0.4; max: 2; step: 0.1; decimals: 1; label: Perception radius; unit: m" position="0.36 0.195 0.002"></a-entity>
           <a-entity ui-slider="key: blind; min: 0; max: 180; step: 10; label: Blind angle behind; unit: °" position="0.36 0.120 0.002"></a-entity>
           <a-entity ui-slider="key: turnDeg; min: 20; max: 150; step: 5; label: Fastest turn; unit: °/s" position="0.36 0.045 0.002"></a-entity>
-          <a-entity ui-slider="key: n; min: 50; max: 1000; step: 50; label: Number of fish; rule: false" position="0.36 -0.030 0.002"></a-entity>
-          <a-entity ui-slider="key: preds; min: 0; max: 4; step: 1; label: Predators; rule: false" position="0.36 -0.105 0.002"></a-entity>
+          <a-entity ui-slider="key: n; min: 50; max: 2000; step: 50; label: Number of fish; rule: false" position="0.36 -0.030 0.002"></a-entity>
+          <a-entity ui-slider="key: preds; min: 0; max: 8; step: 1; label: Predators; rule: false" position="0.36 -0.105 0.002"></a-entity>
           <a-entity ui-slider="key: speed; min: 0.25; max: 2; step: 0.25; decimals: 2; label: Simulation speed; unit: ×; rule: false" position="0.36 -0.180 0.002"></a-entity>
           <a-entity ui-button="action: p3:school; width: 0.18" position="0.170 -0.265 0.002"></a-entity>
           <a-entity ui-button="action: p3:noali; width: 0.18" position="0.360 -0.265 0.002"></a-entity>
@@ -2308,7 +2656,8 @@ AFRAME.registerComponent('explain-display', {
           <a-entity ui-button="action: pause; width: 0.18" position="0.360 -0.520 0.002"></a-entity>
           <a-entity ui-button="action: hide; width: 0.18" position="0.550 -0.520 0.002"></a-entity>
           <a-entity ui-button="action: toTank; width: 0.18" position="0.170 -0.605 0.002"></a-entity>
-          <a-entity ui-button="action: explain; width: 0.37" position="0.455 -0.605 0.002"></a-entity>
+          <a-entity ui-button="action: explain; width: 0.18" position="0.360 -0.605 0.002"></a-entity>
+          <a-entity ui-button="action: scenery; width: 0.18" position="0.550 -0.605 0.002"></a-entity>
           <a-entity info-button="key: S" position="-0.420 0.170 0.003"></a-entity>
           <a-entity info-button="key: P" position="-0.034 0.051 0.003"></a-entity>
           <a-entity info-button="key: M" position="-0.034 -0.002 0.003"></a-entity>
