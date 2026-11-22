@@ -1,0 +1,2807 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Bushfire Spread 2 (VR)</title>
+    <script src="https://aframe.io/releases/1.7.0/aframe.min.js"></script>
+    <script>
+// ===================== MODEL (no graphics) =====================
+// The land is a grid of 10 m squares: 384 x 384 (3.84 km across) or 512 x 512 (5.12 km).
+// For every square the model works out WHEN the fire arrives, using the fastest route from
+// any burning square (a "minimum travel time" method, like Dijkstra's shortest-path algorithm).
+// Each step between neighbouring squares takes   distance / rate of spread,   where
+//   rate of spread R = R0(fuel) x moisture factor x wind factor(direction) x slope factor
+//   wind:  head-fire speed rises as exp(0.05 U)  (U in km/h) and the fire grows as an ellipse
+//          with length/breadth = 1 + 0.0012 U^2.154  (Alexander 1985), ignition at the rear focus
+//   slope: McArthur's rule of thumb, speed doubles for every 10 degrees upslope: exp(0.069 * slope)
+//   moisture: exp(-0.11 (M - 6)), no spread at all above 25% moisture
+// Using 16 neighbours (including "knight's moves") avoids the octagon-shaped fires a simple grid gives.
+//
+// New in version 2:
+//   Trails, roads and cleared ground carry no fuel. Flames cross such a gap only if they are long enough:
+//   flame length (x up to 1.5 when the wind leans them across) must exceed the width of the gap.
+//   Houses do not carry the fire, but each can be lost: to flames or radiant heat from fuel burning
+//   close by, to embers blown from burning forest upwind (when embers are switched on), or to a
+//   burning neighbour. These house rules are deliberately simple and the numbers are rough.
+const DX = 10;                               // cell size (m)
+let N = 384, L = N * DX;                     // cells per side and domain width (m)
+let HALF = (N - 1) / 2 * DX;                 // distance from the centre to the outermost cell centres
+const NONE = 0, GRASS = 1, FOREST = 2;
+const TRAIL_W = 5, ROAD_W = 14, CLEAR_W = 200;   // width (m) recorded for squares with no fuel; 200 = wide cleared ground
+const FUELS = [
+  // R0: spread rate on flat ground, no wind, 6% moisture (m/min); flame / smoulder: how long a square
+  // burns (min, lengthened a little so the burning band is visible); flameH: flame length (m) at R0
+  { name: 'Bare ground', R0: 0,   flame: 0, smoulder: 0,  flameH: 0,   embers: 0 },
+  { name: 'Grass',       R0: 6.7, flame: 2, smoulder: 5,  flameH: 2.5, embers: 0.12 },
+  { name: 'Forest',      R0: 3.3, flame: 8, smoulder: 45, flameH: 11,  embers: 1 }
+];
+const TERRAINS = [['hills', 'Rolling hills'], ['hill', 'Single hill'], ['ridges', 'Ridges'],
+                  ['valley', 'Valley'], ['flat', 'Flat plain']];
+const FUELMAPS = [['mixed', 'Grass + forest'], ['grass', 'All grass'], ['forest', 'All forest']];
+const BUILTS = [['none', 'None'], ['town', 'Town by the forest'], ['bush', 'Houses in the bush']];
+const HOUSE_BURN = 30;                       // minutes a house burns before it is counted as lost
+
+const DEFAULTS = { windSpeed: 25, windDir: 315, moisture: 6, speed: 4, slope: true, spotting: false,
+                   timeMap: false, night: false, streaks: true, paused: false,
+                   arrows: false, grid: false };   // arrows: speed and direction of the fire edge; grid: show the squares
+
+const SIM = {
+  params: Object.assign({}, DEFAULTS),
+  terrain: 'hills', fuelMap: 'mixed', built: 'none',
+  active: [], flaming: [], smould: [], justBurnt: [], embers: [], flashes: [],
+  houses: [], lines: [], linesVer: 0, housesVer: 0,
+  now: 0, t0: 0, started: false, burnt: 0, spots: 0,
+  dirty: false, lastRebuild: 0, last: {}, windChange: null,
+  terrainVer: 0, fuelVer: 0, P: null, tbox: null, tboxFull: true,
+  cnt: { tot: [0, 0, 0], burning: [0, 0, 0], burnt: [0, 0, 0], ver: -1 }, hist: [], lastHist: -1, lastSweep: 0
+};
+function allocGrid() {
+  const n = N * N;
+  SIM.h = new Float32Array(n);        // ground height (m)
+  SIM.fuel = new Uint8Array(n);       // NONE / GRASS / FOREST
+  SIM.bw = new Uint8Array(n);         // for squares with no fuel: width of the gap (TRAIL_W, ROAD_W or CLEAR_W)
+  SIM.state = new Uint8Array(n);      // 0 unburnt, 1 burning or smouldering, 2 burnt out
+  SIM.inner = new Uint8Array(n);      // 1 = burnt square with nothing left to ignite nearby (skipped in recalculations)
+  SIM.tIgn = new Float32Array(n);     // time the fire arrived (min)
+  SIM.ros = new Float32Array(n);      // rate of spread with which it arrived (m/min): sets flame length
+  SIM.tTent = new Float64Array(n);    // provisional arrival times for unburnt squares
+  SIM.rTent = new Float32Array(n);
+}
+allocGrid();
+
+function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+// Smooth value noise for building landscapes
+function makeNoise(seed) {
+  const r = mulberry32(seed), P = 256, g = new Float32Array(P * P);
+  for (let i = 0; i < P * P; i++) g[i] = r();
+  const s = (t) => t * t * (3 - 2 * t);
+  return function (x, y) {
+    const xi = Math.floor(x), yi = Math.floor(y), fx = s(x - xi), fy = s(y - yi);
+    const a = (xi & 255) + (yi & 255) * P, b = ((xi + 1) & 255) + (yi & 255) * P;
+    const c = (xi & 255) + ((yi + 1) & 255) * P, d = ((xi + 1) & 255) + ((yi + 1) & 255) * P;
+    return (g[a] * (1 - fx) + g[b] * fx) * (1 - fy) + (g[c] * (1 - fx) + g[d] * fx) * fy;
+  };
+}
+function fbm(nz, x, y, oct) {
+  let v = 0, amp = 0.5, tot = 0;
+  for (let o = 0; o < oct; o++) { v += amp * nz(x, y); tot += amp; x *= 2.03; y *= 2.03; amp *= 0.5; }
+  return v / tot;
+}
+const cellX = (i) => i * DX - HALF;
+const cellIdx = (x, z) => {
+  const i = Math.round((x + HALF) / DX), j = Math.round((z + HALF) / DX);
+  return (i < 0 || j < 0 || i >= N || j >= N) ? -1 : j * N + i;
+};
+
+function genTerrain(kind) {
+  const nz = makeNoise(11), h = SIM.h;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const x = cellX(i), z = cellX(j), n = fbm(nz, x / 700 + 20, z / 700 + 20, 4);
+    let v;
+    switch (kind) {
+      case 'flat': v = 20; break;
+      case 'hill': v = 20 + 330 * Math.exp(-(x * x + z * z) / (2 * 560 * 560)) + 8 * n; break;
+      case 'ridges': v = 110 + 75 * Math.sin(2 * Math.PI * (x + 120 * Math.sin(2 * Math.PI * z / 2000)) / 1150) + 30 * (n - 0.5); break;
+      case 'valley': v = 25 + 380 * Math.pow(Math.abs(z + 90 * Math.sin(2 * Math.PI * x / 1600)) / (L / 2), 1.5) + 40 * (n - 0.5); break;
+      default: { const m = fbm(nz, x / 1500 + 7, z / 1500 + 7, 3), u = clamp((m - 0.25) / 0.55, 0, 1); v = 15 + 230 * u * u * (3 - 2 * u); }
+    }
+    h[j * N + i] = Math.max(0, v);
+  }
+  SIM.terrain = kind; SIM.terrainVer++; SIM.dirty = true; SIM.tboxFull = true;
+}
+
+function genFuel(kind) {
+  const nz = makeNoise(5), h = SIM.h;
+  let mean = 0; for (let c = 0; c < N * N; c++) mean += h[c]; mean /= N * N;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const c = j * N + i;
+    if (kind === 'grass') SIM.fuel[c] = GRASS;
+    else if (kind === 'forest') SIM.fuel[c] = FOREST;
+    else {
+      const n = fbm(nz, cellX(i) / 450 + 50, cellX(j) / 450 + 50, 3) + 0.0012 * (h[c] - mean);
+      SIM.fuel[c] = n > 0.53 ? FOREST : GRASS;
+    }
+  }
+  SIM.bw.fill(0);
+  SIM.fuelMap = kind; SIM.fuelVer++; SIM.dirty = true;
+}
+
+// ---------- Trails, roads, cleared ground and houses ----------
+function setGap(c, w) {
+  if (c < 0 || SIM.state[c] !== 0) return;
+  const old = SIM.bw[c];
+  SIM.fuel[c] = NONE;
+  SIM.bw[c] = (w === CLEAR_W) ? (old && old < CLEAR_W ? old : CLEAR_W) : Math.max(w, old === CLEAR_W ? 0 : old);
+}
+function rasterSeg(x0, z0, x1, z1, type) {
+  const len = Math.hypot(x1 - x0, z1 - z0), n = Math.max(1, Math.ceil(len / (DX * 0.4)));
+  for (let k = 0; k <= n; k++) {
+    const x = x0 + (x1 - x0) * k / n, z = z0 + (z1 - z0) * k / n;
+    if (type === 'trail') setGap(cellIdx(x, z), TRAIL_W);
+    else for (let dz = -DX; dz <= DX; dz += DX) for (let dx = -DX; dx <= DX; dx += DX) {
+      const c = cellIdx(x + dx, z + dz);
+      if (c < 0) continue;
+      if (Math.hypot(cellX(c % N) - x, cellX((c / N) | 0) - z) <= 7.5) setGap(c, ROAD_W);
+    }
+  }
+}
+function addLine(type, pts) {
+  const line = { type, pts: pts.map((p) => [p[0], p[1]]) };
+  SIM.lines.push(line);
+  for (let k = 1; k < pts.length; k++) rasterSeg(pts[k - 1][0], pts[k - 1][1], pts[k][0], pts[k][1], type);
+  if (pts.length === 1) rasterSeg(pts[0][0], pts[0][1], pts[0][0], pts[0][1], type);
+  SIM.linesVer++; SIM.fuelVer++; SIM.dirty = true;
+  return line;
+}
+function extendLine(line, x, z) {
+  const p = line.pts[line.pts.length - 1];
+  line.pts.push([x, z]);
+  rasterSeg(p[0], p[1], x, z, line.type);
+  SIM.linesVer++; SIM.fuelVer++; SIM.dirty = true;
+}
+// Paint fuel (GRASS or FOREST) or clear it (NONE) inside a circle. Trails and roads are left alone.
+function paintFuel(x, z, radius, f) {
+  const r = Math.ceil(radius / DX), ic = Math.round((x + HALF) / DX), jc = Math.round((z + HALF) / DX);
+  let changed = false;
+  for (let j = jc - r; j <= jc + r; j++) for (let i = ic - r; i <= ic + r; i++) {
+    if (i < 0 || j < 0 || i >= N || j >= N) continue;
+    const dx = cellX(i) - x, dz = cellX(j) - z, c = j * N + i;
+    if (dx * dx + dz * dz > radius * radius || SIM.state[c] !== 0) continue;
+    const w = SIM.bw[c];
+    if (w > 0 && w < CLEAR_W) continue;
+    if (f === NONE) { if (SIM.fuel[c] !== NONE || w !== CLEAR_W) { SIM.fuel[c] = NONE; SIM.bw[c] = CLEAR_W; changed = true; } }
+    else if (SIM.fuel[c] !== f) { SIM.fuel[c] = f; SIM.bw[c] = 0; changed = true; }
+  }
+  if (changed) { SIM.fuelVer++; SIM.dirty = true; }
+}
+// Add a house (with a small cleared yard). Returns false if there is no room or the ground has burnt.
+function addHouse(x, z, rot) {
+  const c = cellIdx(x, z);
+  if (c < 0 || SIM.state[c] !== 0 || SIM.houses.length >= 400) return false;
+  if (Math.abs(x) > HALF - 20 || Math.abs(z) > HALF - 20) return false;
+  for (const h of SIM.houses) if (Math.hypot(h.x - x, h.z - z) < 28) return false;
+  paintFuel(x, z, 14, NONE);
+  SIM.houses.push({ x, z, rot: rot || 0, state: 0, t: 0, cause: '' });   // state: 0 standing, 1 burning, 2 lost
+  SIM.housesVer++;
+  return true;
+}
+function genBuilt(kind) {
+  SIM.lines = []; SIM.houses = []; SIM.linesVer++; SIM.housesVer++;
+  SIM.built = kind;
+  const HL = L / 2;
+  if (kind === 'town') {
+    const tx = 0.14 * L, tz = 0.13 * L;
+    // the town sits in open grass, south-east of the map centre
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      if (Math.abs(cellX(i) - tx) < 440 && Math.abs(cellX(j) - tz) < 250) { SIM.fuel[j * N + i] = GRASS; SIM.bw[j * N + i] = 0; }
+    }
+    const main = [];
+    for (let x = -HL; x <= HL + 1; x += 80) {
+      const d = Math.abs(x - tx), e = clamp((d - 450) / 500, 0, 1);
+      main.push([x, tz + 140 * Math.sin((x - tx) / 600) * e * e * (3 - 2 * e)]);
+    }
+    addLine('road', main);
+    for (const dz of [-150, 150]) addLine('road', [[tx - 350, tz + dz], [tx + 350, tz + dz]]);
+    for (const dx of [-350, 0, 350]) addLine('road', [[tx + dx, tz - 150], [tx + dx, tz + 150]]);
+    for (const dz of [-150, 0, 150]) for (let x = tx - 315; x <= tx + 315; x += 45) {
+      if (Math.abs(x - tx) < 24) continue;
+      for (const side of [-1, 1]) addHouse(x, tz + dz + side * 27, 0);
+    }
+    // a fire trail between the forest and the town, on the sides the worst winds come from
+    addLine('trail', [[tx - 520, tz + 300], [tx - 520, tz - 310], [tx + 520, tz - 310]]);
+  } else if (kind === 'bush') {
+    const road = [];
+    for (let s = 0; s <= 1.0001; s += 0.02) road.push([-HL + s * L, 0.22 * L * Math.sin(2 * Math.PI * (0.9 * s + 0.1))]);
+    addLine('road', road);
+    let acc = 0, side = 1;
+    for (let k = 1; k < road.length; k++) {
+      const a = road[k - 1], b = road[k], len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      acc += len;
+      if (acc < 105) continue;
+      acc = 0; side = -side;
+      const nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
+      addHouse(b[0] + nx * 32 * side, b[1] + nz * 32 * side, Math.atan2(-(b[1] - a[1]), b[0] - a[0]));
+    }
+    addLine('trail', [[-0.12 * L, -HL], [-0.05 * L, -0.2 * L], [0.06 * L, 0.15 * L], [0.02 * L, HL]]);
+  }
+  SIM.fuelVer++; SIM.dirty = true;
+}
+function buildLandscape(terrain, fuelMap, built) {
+  resetFire();                       // clear the old fire first: nothing can be built on burnt ground
+  genTerrain(terrain); genFuel(fuelMap); genBuilt(built);
+  SIM.cnt.ver = -1;
+}
+
+// The 16 neighbour steps. Diagonal and knight's moves may not slip through gaps in a firebreak.
+const NB = [];
+for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+  const a = Math.abs(di), b = Math.abs(dj);
+  if (!((Math.max(a, b) === 1) || (a + b === 3))) continue;
+  const len = Math.hypot(di, dj), nb = { di, dj, d: DX * len, ux: di / len, uz: dj / len, via: null, both: false };
+  if (a === 1 && b === 1) nb.via = [[di, 0], [0, dj]];
+  else if (a === 2) { nb.via = [[di / 2, 0], [di / 2, dj]]; nb.both = true; }
+  else if (b === 2) { nb.via = [[0, dj / 2], [di, dj / 2]]; nb.both = true; }
+  NB.push(nb);
+}
+const DIR8 = NB.filter((nb) => Math.max(Math.abs(nb.di), Math.abs(nb.dj)) === 1);
+
+// A min-heap of (time, cell) pairs; out-of-date entries are skipped when popped
+const HEAP = {
+  k: new Float64Array(4096), v: new Int32Array(4096), n: 0,
+  clear() { this.n = 0; },
+  push(key, val) {
+    if (this.n === this.k.length) {
+      const k2 = new Float64Array(this.n * 2), v2 = new Int32Array(this.n * 2);
+      k2.set(this.k); v2.set(this.v); this.k = k2; this.v = v2;
+    }
+    let i = this.n++;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (this.k[p] <= key) break;
+      this.k[i] = this.k[p]; this.v[i] = this.v[p]; i = p;
+    }
+    this.k[i] = key; this.v[i] = val;
+  },
+  pop() {
+    const top = this.v[0]; this.topKey = this.k[0];
+    const key = this.k[--this.n], val = this.v[this.n];
+    let i = 0;
+    for (;;) {
+      let c = 2 * i + 1;
+      if (c >= this.n) break;
+      if (c + 1 < this.n && this.k[c + 1] < this.k[c]) c++;
+      if (this.k[c] >= key) break;
+      this.k[i] = this.k[c]; this.v[i] = this.v[c]; i = c;
+    }
+    this.k[i] = key; this.v[i] = val;
+    return top;
+  }
+};
+
+function moistureFactor(M) { return M >= 25 ? 0 : Math.exp(-0.11 * (M - 6)) * Math.min(1, (25 - M) / 5); }
+function windToward() {   // unit vector the wind blows TOWARDS (x east, z south); windDir is where it comes FROM
+  const th = SIM.params.windDir * Math.PI / 180;
+  return [-Math.sin(th), Math.cos(th)];
+}
+function lengthToBreadth(U) { return Math.min(8, 1 + 0.0012 * Math.pow(U, 2.154)); }
+function updateP() {
+  const U = SIM.params.windSpeed, LB = lengthToBreadth(U), w = windToward();
+  SIM.P = { head: Math.exp(0.05 * U), e: Math.sqrt(1 - 1 / (LB * LB)), wx: w[0], wz: w[1], U,
+            moist: moistureFactor(SIM.params.moisture), slope: SIM.params.slope };
+}
+// Rate of spread (m/min) for fire moving from square a to square b along a step (nb: length d, direction ux, uz)
+function spreadRate(a, b, nb) {
+  const f = SIM.fuel[b], P = SIM.P;
+  let R = FUELS[f].R0 * P.moist;
+  if (R <= 0) return 0;
+  R *= P.head * (1 - P.e) / (1 - P.e * (nb.ux * P.wx + nb.uz * P.wz));
+  if (P.slope) {
+    const deg = Math.atan((SIM.h[b] - SIM.h[a]) / nb.d) * 57.29578;
+    R *= clamp(Math.exp(0.069 * deg), 0.3, 6);   // capped near 26 degrees
+  }
+  return R;
+}
+// Flame length (m) of a burning square: grows with fire intensity, here with the rate of spread (Byram: L ~ I^0.46)
+function flameLen(c) {
+  const F = FUELS[SIM.fuel[c]];
+  return F.R0 ? F.flameH * clamp(Math.pow(SIM.ros[c] / F.R0, 0.46), 0.6, 3.5) : 0;
+}
+const _jump = { d: 0, ux: 0, uz: 0 };
+function relaxFrom(c, t0, tMin) {
+  const ci = c % N, cj = (c / N) | 0, fuel = SIM.fuel, state = SIM.state;
+  for (let k = 0; k < NB.length; k++) {
+    const nb = NB[k], i = ci + nb.di, j = cj + nb.dj;
+    if (i < 0 || j < 0 || i >= N || j >= N) continue;
+    const b = j * N + i;
+    if (state[b] !== 0 || !fuel[b]) continue;
+    if (nb.via) {
+      const f1 = fuel[(cj + nb.via[0][1]) * N + ci + nb.via[0][0]] > 0;
+      const f2 = fuel[(cj + nb.via[1][1]) * N + ci + nb.via[1][0]] > 0;
+      if (nb.both ? !(f1 && f2) : !(f1 || f2)) continue;
+    }
+    const R = spreadRate(c, b, nb);
+    if (R <= 0) continue;
+    const t = Math.max(tMin, t0 + nb.d / R);
+    if (t < SIM.tTent[b]) { SIM.tTent[b] = t; SIM.rTent[b] = R; HEAP.push(t, b); }
+  }
+  // Flames can reach across a narrow gap (a trail, a road, a strip of cleared ground) if they are long enough.
+  // Only squares that are still flaming can do this.
+  const F = FUELS[fuel[c]];
+  if (!F.R0 || SIM.now - t0 > F.flame) return;
+  const FL = flameLen(c), P = SIM.P, lean = Math.min(1, P.U / 30);
+  for (let k = 0; k < 8; k++) {
+    const nb = DIR8[k];
+    let i = ci + nb.di, j = cj + nb.dj;
+    if (i < 0 || j < 0 || i >= N || j >= N) continue;
+    let b = j * N + i;
+    if (fuel[b]) continue;                                   // fuel next door: ordinary spread handles it
+    let maxw = 0, cells = 0, wide = false, ok = true;
+    while (!fuel[b]) {
+      const w = SIM.bw[b];
+      if (w === 0 || w >= CLEAR_W) wide = true; else if (w > maxw) maxw = w;
+      cells++; i += nb.di; j += nb.dj;
+      if (cells > 4 || i < 0 || j < 0 || i >= N || j >= N) { ok = false; break; }
+      b = j * N + i;
+    }
+    if (!ok || state[b] !== 0) continue;
+    const stepLen = nb.d / DX, gap = (wide ? cells * DX : maxw) * stepLen;
+    const reach = FL * (1 + 0.5 * lean * Math.max(0, nb.ux * P.wx + nb.uz * P.wz));
+    if (reach <= gap) continue;
+    _jump.d = (cells + 1) * nb.d; _jump.ux = nb.ux; _jump.uz = nb.uz;
+    const R = spreadRate(c, b, _jump);
+    if (R <= 0) continue;
+    const t = Math.max(tMin, t0 + 1.5 * _jump.d / R);
+    if (t < SIM.tTent[b]) { SIM.tTent[b] = t; SIM.rTent[b] = R; HEAP.push(t, b); }
+  }
+}
+
+// ---------- Houses: can this newly burning square set a house alight? ----------
+let houseRnd = mulberry32(7);
+function igniteHouse(h, cause) {
+  if (h.state !== 0) return;
+  h.state = 1; h.t = SIM.now; h.cause = cause;
+  for (const o of SIM.houses) {                              // a burning house can set its close neighbours alight
+    if (o.state === 0 && Math.hypot(o.x - h.x, o.z - h.z) < 34 && houseRnd() < 0.2) o.pending = SIM.now + 6 + 10 * houseRnd();
+  }
+}
+function exposeHouses(c) {
+  const hs = SIM.houses;
+  if (!hs.length) return;
+  const f = SIM.fuel[c], F = FUELS[f], P = SIM.P, FL = flameLen(c);
+  const x = cellX(c % N), z = cellX((c / N) | 0);
+  const reach = 8 + 2.5 * FL;                                  // flames and radiant heat threaten houses this close (m)
+  const embers = SIM.params.spotting && P.U >= 5 ? 0.0025 * F.embers * Math.min(1, P.moist) * (FL / F.flameH) : 0;
+  const Ld = 30 + 5 * P.U;                                   // distance over which ember attack fades (m)
+  for (let k = 0; k < hs.length; k++) {
+    const h = hs[k];
+    if (h.state !== 0) continue;
+    const dx = h.x - x, dz = h.z - z;
+    if (dx > 900 || dx < -900 || dz > 900 || dz < -900) continue;
+    const d = Math.hypot(dx, dz);
+    if (d < reach) {
+      const q = 1 - d / reach;
+      if (houseRnd() < 0.35 * q * q) { igniteHouse(h, 'flames'); continue; }
+    }
+    if (embers > 0) {
+      const along = dx * P.wx + dz * P.wz;                   // how far downwind of this square the house is
+      if (along <= 0 || along > 5 * Ld) continue;
+      const lat = (-dx * P.wz + dz * P.wx) / (0.3 * along + 20);
+      if (houseRnd() < embers * Math.exp(-along / Ld - lat * lat)) igniteHouse(h, 'embers');
+    }
+  }
+}
+
+function igniteCell(c, t, R) {
+  if (SIM.state[c] !== 0 || !SIM.fuel[c]) return false;
+  SIM.state[c] = 1; SIM.tIgn[c] = t; SIM.ros[c] = R;
+  SIM.active.push(c); SIM.flaming.push(c); SIM.burnt++; SIM.cnt.burning[SIM.fuel[c]]++;
+  relaxFrom(c, t, t);
+  exposeHouses(c);
+  return true;
+}
+// After wind, moisture, slope, terrain or fuel changes, recompute the provisional arrival times.
+// Only burnt squares that still have something unburnt within two squares need to be looked at.
+function rebuildFront() {
+  updateP();
+  HEAP.clear();
+  const st = SIM.state, inner = SIM.inner, fuel = SIM.fuel, bw = SIM.bw;
+  for (let c = 0; c < N * N; c++) if (st[c] === 0) SIM.tTent[c] = Infinity;
+  for (let c = 0; c < N * N; c++) {
+    if (st[c] === 0 || inner[c]) continue;
+    const i = c % N, j = (c / N) | 0;
+    let edge = false;
+    for (let dj = -2; dj <= 2 && !edge; dj++) for (let di = -2; di <= 2; di++) {
+      const ii = i + di, jj = j + dj;
+      if (ii < 0 || jj < 0 || ii >= N || jj >= N) continue;
+      const b = jj * N + ii;
+      if (st[b] === 0 && (fuel[b] || (bw[b] > 0 && bw[b] < CLEAR_W))) { edge = true; break; }
+    }
+    if (edge) relaxFrom(c, SIM.tIgn[c], SIM.now); else inner[c] = 1;
+  }
+  SIM.dirty = false;
+}
+
+// Start a fire at model position (x, z) metres. Returns false if there is nothing there to burn.
+function startFire(x, z) {
+  const c = cellIdx(x, z);
+  if (c < 0 || !SIM.fuel[c] || SIM.state[c] !== 0) return false;
+  updateP();
+  if (SIM.P.moist <= 0) return false;
+  if (!SIM.started) { SIM.started = true; SIM.t0 = SIM.now; }
+  igniteCell(c, SIM.now, FUELS[SIM.fuel[c]].R0 * SIM.P.moist);
+  SIM.flashes.push({ c, spot: false, age: 0 });
+  return true;
+}
+
+let emberRnd = mulberry32(99);
+function resetFire() {
+  SIM.state.fill(0); SIM.inner.fill(0); SIM.tIgn.fill(Infinity); SIM.tTent.fill(Infinity); SIM.ros.fill(0);
+  HEAP.clear();
+  SIM.active = []; SIM.flaming = []; SIM.smould = []; SIM.justBurnt = []; SIM.embers = []; SIM.flashes = [];
+  SIM.now = 0; SIM.t0 = 0; SIM.started = false; SIM.burnt = 0; SIM.spots = 0;
+  SIM.windChange = null; SIM.params.paused = false;
+  SIM.cnt.burning = [0, 0, 0]; SIM.cnt.burnt = [0, 0, 0]; SIM.cnt.ver = -1;
+  SIM.hist = []; SIM.lastHist = -1; SIM.lastSweep = 0; SIM.resets = (SIM.resets || 0) + 1;
+  for (const h of SIM.houses) { h.state = 0; h.t = 0; h.cause = ''; h.pending = 0; }
+  emberRnd = mulberry32(99); houseRnd = mulberry32(7);
+  updateP();
+}
+
+// Terrain editing
+function sculpt(x, z, radius, amount) {
+  const s2 = 2 * (radius / 2) * (radius / 2), r = Math.ceil(radius / DX);
+  const ic = Math.round((x + HALF) / DX), jc = Math.round((z + HALF) / DX);
+  for (let j = jc - r; j <= jc + r; j++) for (let i = ic - r; i <= ic + r; i++) {
+    if (i < 0 || j < 0 || i >= N || j >= N) continue;
+    const dx = cellX(i) - x, dz = cellX(j) - z, c = j * N + i;
+    SIM.h[c] = clamp(SIM.h[c] + amount * Math.exp(-(dx * dx + dz * dz) / s2), 0, 650);
+  }
+  // remember which part of the land changed, so only that part needs redrawing
+  const b = SIM.tbox, e = radius * 1.7;
+  if (!b) SIM.tbox = [x - e, z - e, x + e, z + e];
+  else { b[0] = Math.min(b[0], x - e); b[1] = Math.min(b[1], z - e); b[2] = Math.max(b[2], x + e); b[3] = Math.max(b[3], z + e); }
+  SIM.terrainVer++; SIM.dirty = true;
+}
+
+function heightAt(x, z) {
+  const gx = clamp((x + HALF) / DX, 0, N - 1.001), gz = clamp((z + HALF) / DX, 0, N - 1.001);
+  const i = Math.floor(gx), j = Math.floor(gz), fx = gx - i, fz = gz - j, h = SIM.h, c = j * N + i;
+  return (h[c] * (1 - fx) + h[c + 1] * fx) * (1 - fz) + (h[c + N] * (1 - fx) + h[c + N + 1] * fx) * fz;
+}
+
+// Embers: launched from flaming squares, carried downwind, and may start spot fires where they land
+function gauss() { return Math.sqrt(-2 * Math.log(emberRnd() + 1e-9)) * Math.cos(2 * Math.PI * emberRnd()); }
+function launchEmbers(dtSim) {
+  const p = SIM.params, U = p.windSpeed;
+  if (!p.spotting || U < 5 || SIM.embers.length > 160) return;
+  const rate = 0.003 * Math.pow(U / 30, 1.5) * (DX / 20) * (DX / 20);   // embers per minute from one flaming forest square
+  const [wx, wz] = windToward();
+  for (const c of SIM.flaming) {
+    const f = SIM.fuel[c];
+    if (SIM.now - SIM.tIgn[c] > FUELS[f].flame) continue;
+    if (emberRnd() > rate * FUELS[f].embers * dtSim) continue;
+    const dist = Math.min(3000, (40 + 12 * U) * -Math.log(emberRnd() + 1e-9));
+    const lat = gauss() * 0.25 * dist;
+    const x0 = cellX(c % N), z0 = cellX((c / N) | 0);
+    SIM.embers.push({ x0, z0, h0: SIM.h[c], x1: x0 + wx * dist - wz * lat, z1: z0 + wz * dist + wx * lat,
+                      dist, age: 0, dur: 1.2 + dist / 700 });
+  }
+}
+function flyEmbers(dtReal) {
+  for (let k = SIM.embers.length - 1; k >= 0; k--) {
+    const e = SIM.embers[k];
+    e.age += dtReal;
+    if (e.age < e.dur) continue;
+    SIM.embers.splice(k, 1);
+    const c = cellIdx(e.x1, e.z1);
+    if (c < 0 || SIM.state[c] !== 0 || !SIM.fuel[c]) continue;
+    const pIgnite = 0.3 * Math.min(1, SIM.P.moist) * (SIM.fuel[c] === FOREST ? 1 : 0.7);
+    if (emberRnd() < pIgnite && igniteCell(c, SIM.now, FUELS[SIM.fuel[c]].R0 * SIM.P.moist)) {
+      SIM.spots++; SIM.flashes.push({ c, spot: true, age: 0 });
+    }
+  }
+}
+
+// A few times a second: sort burning squares into flaming and smouldering, retire the burnt-out ones,
+// advance burning houses, and record a point for the graphs
+function sweep() {
+  const act = SIM.active, fl = SIM.flaming, sm = SIM.smould, now = SIM.now;
+  fl.length = 0; sm.length = 0;
+  for (let k = act.length - 1; k >= 0; k--) {
+    const c = act[k], f = SIM.fuel[c], F = FUELS[f], age = now - SIM.tIgn[c];
+    if (age > F.flame + F.smoulder) {
+      SIM.state[c] = 2; act[k] = act[act.length - 1]; act.pop();
+      SIM.cnt.burning[f]--; SIM.cnt.burnt[f]++;
+      if (SIM.justBurnt.length < 200000) SIM.justBurnt.push(c);
+    } else if (age < F.flame) fl.push(c); else sm.push(c);
+  }
+  for (const h of SIM.houses) {
+    if (h.state === 0 && h.pending && now >= h.pending) { h.pending = 0; igniteHouse(h, 'neighbour'); }
+    if (h.state === 1 && now - h.t > HOUSE_BURN) h.state = 2;
+  }
+  const el = now - SIM.t0;
+  if (SIM.started && el - SIM.lastHist >= 1) {
+    SIM.lastHist = el;
+    const s = stats();
+    SIM.hist.push([el, s.frac.all, s.frac.grass, s.frac.forest, s.houses.n ? (s.houses.burning + s.houses.lost) / s.houses.n : 0]);
+    if (SIM.hist.length > 1500) SIM.hist = SIM.hist.filter((p, k) => k % 2 === 0);
+  }
+}
+
+// Advance the model by dtReal seconds of real time
+function stepModel(dtReal) {
+  const p = SIM.params;
+  for (let k = SIM.flashes.length - 1; k >= 0; k--) if ((SIM.flashes[k].age += dtReal) > 1.5) SIM.flashes.splice(k, 1);
+  if (p.paused) return;
+  // anything that changes spread rates triggers a (throttled) recalculation of the front
+  const key = p.windSpeed + '|' + p.windDir + '|' + p.moisture + '|' + p.slope;
+  if (key !== SIM.last.key) { SIM.last.key = key; SIM.dirty = true; }
+  if (!SIM.started) { if (SIM.dirty) updateP(); return; }
+  const dtSim = dtReal * p.speed;
+  // a scheduled wind change: the wind swings round over a few minutes
+  const wc = SIM.windChange;
+  if (wc && SIM.now - SIM.t0 >= wc.at) {
+    let d = ((wc.dir - p.windDir + 540) % 360) - 180;
+    const turn = 12 * dtSim;                               // degrees per minute
+    p.windDir = Math.abs(d) <= turn ? wc.dir : (p.windDir + Math.sign(d) * turn + 360) % 360;
+    if (wc.speed !== undefined) p.windSpeed += clamp(wc.speed - p.windSpeed, -2 * dtSim, 2 * dtSim);
+    if (p.windDir === wc.dir && (wc.speed === undefined || Math.abs(p.windSpeed - wc.speed) < 0.5)) {
+      p.windSpeed = wc.speed !== undefined ? wc.speed : p.windSpeed; SIM.windChange = null;
+    }
+    p.windDir = Math.round(p.windDir * 10) / 10; p.windSpeed = Math.round(p.windSpeed * 10) / 10;
+  }
+  const t = performance.now();
+  if (SIM.dirty && t - SIM.lastRebuild > 150) { rebuildFront(); SIM.lastRebuild = t; }
+  if (!SIM.P) updateP();
+  SIM.now += dtSim;
+  while (HEAP.n && HEAP.k[0] <= SIM.now) {
+    const c = HEAP.pop(), key2 = HEAP.topKey;
+    if (SIM.state[c] !== 0 || key2 !== SIM.tTent[c]) continue;
+    igniteCell(c, key2, SIM.rTent[c]);
+  }
+  if (t - SIM.lastSweep > 100 || t < SIM.lastSweep) { SIM.lastSweep = t; sweep(); }
+  launchEmbers(dtSim);
+  flyEmbers(dtReal);
+}
+
+// Summary numbers for the panels
+function stats() {
+  const cnt = SIM.cnt;
+  if (cnt.ver !== SIM.fuelVer) {                 // how many squares of each cover there are (burnt ones keep their type)
+    cnt.ver = SIM.fuelVer; cnt.tot = [0, 0, 0];
+    for (let c = 0; c < N * N; c++) cnt.tot[SIM.fuel[c]]++;
+  }
+  let head = 0, fl = 0;
+  for (const c of SIM.flaming) {
+    if (SIM.now - SIM.tIgn[c] < 3 && SIM.ros[c] > head) { head = SIM.ros[c]; fl = flameLen(c); }
+  }
+  const n = N * N, part = (f) => ({ tot: cnt.tot[f], burning: cnt.burning[f], burnt: cnt.burnt[f] });
+  const g = part(GRASS), fo = part(FOREST);
+  const all = { tot: n, burning: g.burning + fo.burning, burnt: g.burnt + fo.burnt };
+  const fr = (o) => (o.tot ? (o.burning + o.burnt) / o.tot : 0);
+  const hs = { n: SIM.houses.length, burning: 0, lost: 0, embers: 0 };
+  for (const h of SIM.houses) { if (h.state === 1) hs.burning++; else if (h.state === 2) hs.lost++; if (h.state && h.cause === 'embers') hs.embers++; }
+  return { elapsed: SIM.started ? SIM.now - SIM.t0 : 0, areaHa: SIM.burnt * DX * DX / 1e4, headKmh: head * 0.06, flameLen: fl,
+           flaming: SIM.flaming.length, spots: SIM.spots, all, grass: g, forest: fo, houses: hs,
+           frac: { all: fr(all), grass: fr(g), forest: fr(fo) } };
+}
+function compassName(deg) {
+  const names = ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'];
+  return names[Math.round(((deg % 360) + 360) % 360 / 22.5) % 16];
+}
+function fmtTime(min) {
+  const m = Math.floor(min), h = Math.floor(m / 60);
+  return h > 0 ? `${h} h ${String(m % 60).padStart(2, '0')} min` : `${m} min`;
+}
+
+// Switch between the 3.84 km (384 x 384) and 5.12 km (512 x 512) maps. The landscape is rebuilt and the fire reset.
+function setMapSize(n) {
+  N = n; L = N * DX; HALF = (N - 1) / 2 * DX;
+  allocGrid();
+  buildLandscape(SIM.terrain, SIM.fuelMap, SIM.built);
+  if (typeof WORLD !== 'undefined' && WORLD.comp) WORLD.comp.rebuildGrid();
+}
+
+buildLandscape('hills', 'mixed', 'none');
+
+// ===================== VIEW STATE AND EXPLAINER STEPS =====================
+SIM.mode = 'main';          // 'main' or 'explain'
+SIM.tab = 'fire';           // which tab of the control panel is showing: fire, weather, land or view
+SIM.showDiag = true;        // diagnostics panel on or off
+SIM.step = 0;
+SIM.showEq = false;
+SIM.tool = 'ignite';
+SIM.view = { mode: 'table', yaw: 0, zoom: 1, panX: 0, panZ: 0, gx: 0, gz: 0, gyaw: 0 };
+SIM.pending = null;
+SIM.stencilCell = -1;
+const TABLE = { x: 0, y: 0.72, z: -1.9, width: 2.0 };   // the tabletop map: 2 m across, centred 1.9 m ahead
+const ZOOM_MAX = 20;
+
+// Ready-made starting points on the Fire tab
+const SCENARIOS = [
+  { label: 'Grass fire on a plain', terrain: 'flat', fuel: 'grass', built: 'none', params: { windSpeed: 30, windDir: 270 } },
+  { label: 'Town by the forest', terrain: 'hills', fuel: 'forest', built: 'town', params: { windSpeed: 35, windDir: 315, moisture: 5, spotting: true } },
+  { label: 'Houses in the bush', terrain: 'ridges', fuel: 'mixed', built: 'bush', params: { windSpeed: 30, windDir: 315, spotting: true } }
+];
+function applyScenario(k) {
+  const sc = SCENARIOS[k];
+  buildLandscape(sc.terrain, sc.fuel, sc.built);
+  Object.assign(SIM.params, { windSpeed: DEFAULTS.windSpeed, windDir: DEFAULTS.windDir, moisture: DEFAULTS.moisture, spotting: false }, sc.params);
+  SIM.tool = 'ignite';
+}
+
+// The explainer always uses the 3.84 km map; positions are in metres from the map centre (x east, z south)
+const STEPS = [
+  { title: 'How a fire spreads',
+    text: 'A fire spreads when heat from burning fuel dries out and ignites the fuel next to it. Here the land is flat, the grass is the same everywhere and there is no wind, so the fire grows at the same speed in every direction: a circle. Try making the grass wetter with the slider and watch the fire slow down (wetter grass also looks greener).',
+    eq: 'Time to cross each 10 m square  =  10 m ÷ rate of spread',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 0, speed: 5 }, ignite: [[0, 0]],
+    slider: { key: 'moisture', min: 2, max: 25, step: 0.5, decimals: 1, label: 'Fuel moisture', unit: '%' } },
+  { title: 'Inside the model: squares',
+    text: 'Zoomed in, you can see how the model works. The land is divided into 10 m squares. When a square catches fire, the model works out how long the fire would take to reach each of 16 nearby squares (the arrows): distance ÷ rate of spread. A square ignites at the earliest time any burning square can reach it. Using 16 neighbours, not just the 8 touching ones, keeps fires round rather than octagonal.',
+    eq: 'Arrival time of a square = earliest of (a burning square’s arrival time + distance ÷ rate of spread)',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 0, speed: 0.25 }, ignite: [[0, 0]],
+    view: { zoom: 16 }, stencil: true },
+  { title: 'Wind changes the travel times',
+    text: 'Now a wind blows from the west. Fire spreads faster towards the downwind squares and slower towards the upwind ones, so the times on the arrows change: short downwind, long upwind. Move the wind slider and watch them update. The burning area stretches into an egg shape, one square at a time, and the blue arrows show how fast each part of its edge is moving.',
+    eq: 'Rate towards each neighbour  =  R₀ × moisture factor × wind factor (for that direction) × slope factor',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 30, windDir: 270, speed: 0.25, arrows: true }, ignite: [[0, 0]],
+    view: { zoom: 16 }, stencil: true,
+    slider: { key: 'windSpeed', min: 0, max: 60, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' } },
+  { title: 'Wind pushes the fire',
+    text: 'Wind tilts the flames forward over unburnt fuel and blows hot gases ahead, so the fire stretches into an egg shape. The fast front is the head fire. The sides (the flanks) move more slowly, and a backing fire creeps slowly into the wind. The blue arrows show how fast each part of the edge is moving. Change the wind speed and watch the shape change.',
+    eq: 'Head fire:  R = R₀ × e^(0.05 U)       Length ÷ width ≈ 1 + 0.0012 U^2.15     (U = wind in km/h)',
+    setup: { terrain: 'flat', fuel: 'grass' }, params: { windSpeed: 30, windDir: 270, speed: 3, arrows: true }, ignite: [[-1350, 0]],
+    slider: { key: 'windSpeed', min: 0, max: 60, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' } },
+  { title: 'Fires run uphill',
+    text: 'The fire starts at the western foot of the hill, with no wind. On a slope the flames lean towards the fuel above them and pre-heat it, so the fire races uphill and slows going down the far side: the blue arrows show the speed of each part of its edge. Every 10° of upward slope roughly doubles the speed. Switch the slope effect off and replay: the arrows become equal.',
+    eq: 'Slope factor  ≈  e^(0.069 θ)  ≈  2^(θ ÷ 10°)       (McArthur’s rule of thumb, θ = slope)',
+    setup: { terrain: 'hill', fuel: 'grass' }, params: { windSpeed: 0, speed: 4, arrows: true }, ignite: [[-1000, 0]],
+    toggle: 'slope' },
+  { title: 'Grass and forest',
+    text: 'Grass fires spread fast but burn out within minutes, with flames a few metres long. Forest fires move more slowly but burn for much longer, with flames that can be tens of metres long. The diagnostics panel on the left shows how much of each has burnt. Change the moisture: drier fuel burns faster.',
+    eq: 'Flat ground, no wind, 6% moisture:  grass ≈ 0.4 km/h,  forest ≈ 0.2 km/h.   Flame length ∝ intensity^0.46',
+    setup: { terrain: 'hills', fuel: 'mixed' }, params: { windSpeed: 20, windDir: 315, speed: 4 }, ignite: [[-1350, -1350]],
+    slider: { key: 'moisture', min: 2, max: 25, step: 0.5, decimals: 1, label: 'Fuel moisture', unit: '%' } },
+  { title: 'Fire trails and roads',
+    text: 'A grass fire is heading east towards a dirt fire trail (5 m wide), then a sealed road (14 m). Flames cross a gap only if they are long enough to reach over it. The slow flanks stop at the trail, but the head fire, with longer flames leaning in the wind, jumps it. The road holds. Trails are mainly for access and for fighting the quieter parts of a fire. Raise the wind, or draw your own trails and roads.',
+    eq: 'Fire crosses a gap if   flame length × (1 to 1.5, more when the wind leans the flames across)  >  gap width',
+    setup: { terrain: 'flat', fuel: 'grass', lines: [['trail', [[-350, -1915], [-350, 1915]]], ['road', [[450, -1915], [450, 1915]]]] },
+    params: { windSpeed: 30, windDir: 270, speed: 3 }, ignite: [[-1350, 0]], tool: 'trail', tools: ['trail', 'road', 'ignite'],
+    slider: { key: 'windSpeed', min: 0, max: 60, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' } },
+  { title: 'Embers jump ahead',
+    text: 'Burning bark and leaves are lifted by the smoke plume and carried downwind. Where they land on dry fuel they start spot fires, often hundreds of metres ahead of the front, and in extreme fires many kilometres. Here a forest fire meets the same trail and road: its flames are long enough to cross both, and embers start spot fires well ahead of the front. Raise the wind and watch more embers fly.',
+    eq: 'Spotting distance is random, averaging about  40 m + 12 m × U     (U = wind in km/h)',
+    setup: { terrain: 'flat', fuel: 'forest', lines: [['trail', [[-350, -1915], [-350, 1915]]], ['road', [[450, -1915], [450, 1915]]]] },
+    params: { windSpeed: 40, windDir: 270, moisture: 4, spotting: true, speed: 5 }, ignite: [[-1350, 0]],
+    slider: { key: 'windSpeed', min: 10, max: 70, step: 1, decimals: 0, label: 'Wind speed', unit: 'km/h' }, toggle: 'spotting' },
+  { title: 'How houses are lost',
+    text: 'A town sits in open grass, with forest to the north-west and a hot north-westerly wind. Watch the houses as the fire approaches: many catch fire before the flames arrive, or without the flames ever reaching them. After real fires, investigators find that most houses are lost to embers, which lodge in gutters, decks and gaps, not to the flame front itself. Switch embers off and replay to compare. In this model a house is lost at random, with a chance that depends on how much forest is burning upwind and how close any flames come.',
+    eq: 'Chance of ember attack from each burning forest square falls with distance downwind, over about 30 m + 5 m × U',
+    setup: { terrain: 'hills', fuel: 'forest', built: 'town' }, params: { windSpeed: 35, windDir: 315, moisture: 5, spotting: true, speed: 6 },
+    ignite: [[-1400, -1400]], toggle: 'spotting' },
+  { title: 'Space around homes',
+    text: 'The same town and the same fire. First use the Clear ground tool (selected now) to remove the forest closest to the houses, then press Run the fire and compare the houses lost, on the diagnostics panel, with the last step (about half). A cleared zone keeps flames and heat away and thins the ember attack, but embers still cross it, so some houses are usually still lost. That is why preparing the house itself against embers matters too.',
+    eq: 'Houses lost fall as the cleared zone widens, but not to zero: embers travel hundreds of metres',
+    setup: { terrain: 'hills', fuel: 'forest', built: 'town' }, params: { windSpeed: 35, windDir: 315, moisture: 5, spotting: true, speed: 6 },
+    ignite: [[-1400, -1400]], manual: true, tool: 'clear', tools: ['clear', 'trail', 'forest'] },
+  { title: 'The wind change',
+    text: 'In south-east Australia the worst fire days often bring a hot north-westerly wind followed by a cooler south-westerly change. Watch the fire stretch out towards the south-east, then the wind swings round: the long eastern flank suddenly becomes a head fire several times wider. This happened on Ash Wednesday (1983) and Black Saturday (2009).',
+    eq: 'Wind swings from the north-west (315°) to the south-west (225°)',
+    setup: { terrain: 'hills', fuel: 'grass' }, params: { windSpeed: 30, windDir: 315, speed: 3.5, arrows: true }, ignite: [[-1450, -1450]],
+    windChange: { at: 32, dir: 225, speed: 30 } },
+  { title: 'Reading a fire map',
+    text: 'Each white line joins places the fire reached at the same time, here every 10 minutes, and the colours run from early (purple) to recent (yellow). Where the lines are far apart the fire moved fast; where they bunch up it was slow. Look for fast runs uphill and with the wind. Fire agencies use simulators that produce maps like this to forecast where a fire will go.',
+    eq: 'Gap between lines  =  rate of spread × 10 minutes',
+    setup: { terrain: 'ridges', fuel: 'mixed' }, params: { windSpeed: 25, windDir: 270, timeMap: true, speed: 6 }, ignite: [[-1600, 0]],
+    toggle: 'timeMap' },
+  { title: 'What this model leaves out',
+    text: 'Real fires are far more complicated. Here the fire never changes the wind, but big fires create their own winds and can even build thunderstorms (pyrocumulonimbus). Real winds flow around hills, fuels vary from metre to metre, and whether a particular house survives depends on its construction, its garden and whether anyone defends it. The numbers here are rough. Use the model to see the main ideas, not as a forecast. Press Finish to explore freely.',
+    eq: 'This model:  rate of spread = fuel × moisture × wind × slope',
+    keep: true }
+];
+
+function queueIgnition(st, delay) {
+  SIM.pending = { at: performance.now() + (delay || 800), pts: st.ignite, wc: st.windChange };
+}
+function applyStep(i) {
+  SIM.step = clamp(i, 0, STEPS.length - 1);
+  const st = STEPS[SIM.step];
+  SIM.pending = null;
+  // the explainer is viewed on the tabletop: the whole map, or zoomed in on the first fire to see the squares
+  const zoom = st.view ? st.view.zoom : 1, at = st.ignite ? st.ignite[0] : [0, 0], s = TABLE.width / L * zoom;
+  Object.assign(SIM.view, { mode: 'table', yaw: 0, zoom, panX: zoom > 1 ? -at[0] * s : 0, panZ: zoom > 1 ? -at[1] * s : 0 });
+  if (st.keep) return;
+  buildLandscape(st.setup.terrain, st.setup.fuel, st.setup.built || 'none');
+  for (const [type, pts] of st.setup.lines || []) addLine(type, pts);
+  Object.assign(SIM.params, DEFAULTS, st.params);
+  SIM.tool = st.tool || 'ignite';
+  SIM.stencilCell = st.stencil ? cellIdx(at[0], at[1]) : -1;
+  if (!st.manual) queueIgnition(st);
+}
+// Replay: run the same fire again, keeping the settings and any changes you made to the land
+function replayStep() {
+  const st = STEPS[SIM.step];
+  if (st.keep) return;
+  resetFire();
+  if (st.windChange) { SIM.params.windDir = st.params.windDir; SIM.params.windSpeed = st.params.windSpeed; }
+  queueIgnition(st);
+}
+function enterExplainer() { SIM.mode = 'explain'; if (N !== 384) setMapSize(384); applyStep(0); }
+function exitExplainer() { SIM.mode = 'main'; SIM.pending = null; SIM.tool = 'ignite'; }
+
+// Fire centre (for facing the viewer towards it)
+function fireCentre() {
+  let x = 0, z = 0, n = 0;
+  for (const c of SIM.flaming) { x += cellX(c % N); z += cellX((c / N) | 0); n++; }
+  return n ? [x / n, z / n] : [0, 0];
+}
+function enterGround(x, z) {
+  const v = SIM.view;
+  v.gx = clamp(x, -HALF, HALF); v.gz = clamp(z, -HALF, HALF);
+  const [tx, tz] = fireCentre();
+  let dx = tx - v.gx, dz = tz - v.gz;
+  if (Math.hypot(dx, dz) < 60) { dx = 0; dz = -1; }
+  v.gyaw = Math.atan2(dx, -dz) + camYaw();
+  v.mode = 'ground';
+}
+function lookoutPoint() {
+  let best = 0;
+  for (let c = 0; c < N * N; c++) if (SIM.h[c] > SIM.h[best]) best = c;
+  return [cellX(best % N), cellX((best / N) | 0)];
+}
+
+// ===================== GRAPHICS AND INTERFACE =====================
+const FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+const COL = { text: '#e8eef6', muted: '#8fa3bf', panel: '#0d1726', fire: '#ff8a3d', wind: '#9fd3ff' };
+
+// A flat plane carrying a 2D canvas, used for all text in the scene
+function makeCanvasPlane(widthM, pxW, pxH) {
+  const canvas = document.createElement('canvas');
+  canvas.width = pxW; canvas.height = pxH;
+  const ctx = canvas.getContext('2d');
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false });
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(widthM, widthM * pxH / pxW), mat);
+  return { canvas, ctx, tex, mesh, mat };
+}
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(x, y, w, h, r); else ctx.rect(x, y, w, h);
+}
+// A text label that always faces the viewer; call .setText() to change it
+function makeLabelSprite(text, color, widthM, px) {
+  const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 112;
+  const c = cv.getContext('2d');
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, transparent: true, depthTest: false, depthWrite: false }));
+  sp.scale.set(widthM, widthM * 112 / 1024, 1); sp.renderOrder = 20;
+  sp.setText = (s, col) => {
+    if (sp._txt === s + col) return; sp._txt = s + col;
+    c.clearRect(0, 0, 1024, 112);
+    c.font = `700 ${px || 60}px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.shadowColor = 'rgba(0,0,0,0.95)'; c.shadowBlur = 14; c.fillStyle = col || color;
+    c.fillText(s, 512, 58); t.needsUpdate = true;
+  };
+  sp.setText(text);
+  return sp;
+}
+function wrapLines(ctx, text, maxW) {
+  const words = text.split(' '), lines = []; let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && line) { lines.push(line); line = w; } else line = test;
+  }
+  if (line) lines.push(line);
+  return lines;
+}
+
+// Colours (THREE.Color converts these sRGB hex codes to linear values for lighting)
+const lin = (hex) => new THREE.Color(hex);
+const C = { grassDry: lin('#c9a65a'), grassGreen: lin('#6c9a42'), forestFloor: lin('#4a5a2e'), bare: lin('#b09372'),
+            trail: lin('#c2a57c'), road: lin('#7d7668'), cleared: lin('#b5ab93'),
+            ashGrass: lin('#3b3733'), ashForest: lin('#222020'), char: lin('#151312'), crown: lin('#4d6b39'),
+            crownDry: lin('#6f7a3c'), trunk: lin('#3b2a1c') };
+function ramp(cols, t, out) {
+  t = clamp(t, 0, 1) * (cols.length - 1);
+  const i = Math.min(cols.length - 2, Math.floor(t));
+  return out.copy(cols[i]).lerp(cols[i + 1], t - i);
+}
+// Linear colour value (0 to 1) -> sRGB byte, for writing colours into the land texture
+const SRGB = new Uint8Array(4097);
+for (let i = 0; i <= 4096; i++) { const v = i / 4096; SRGB[i] = Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)); }
+const toByte = (v) => SRGB[(clamp(v, 0, 1) * 4096) | 0];
+
+// Uniforms shared by the land, the trees and the houses
+const UNI = {
+  uSun: { value: new THREE.Vector3(-0.45, 0.8, -0.4).normalize() },   // afternoon sun in the north-west
+  uLight: { value: 0.85 }, uAmb: { value: 0.38 }, uNow: { value: 0 }, uT0: { value: 0 },
+  uContour: { value: 10 }, uShowTime: { value: 0 }, uTopo: { value: 0.14 }, uSpeck: { value: 0 },
+  uGrid: { value: 0 }, uGridDX: { value: DX }, uGridOff: { value: 64 }, uTime: { value: 0 },
+  uTexA: { value: null }, uTexT: { value: null }, uBig: { value: 1 }
+};
+const HALFH = { value: 600 };   // half the viewport height in pixels, for particle sizes
+
+// The land is drawn as a smooth mesh. The state of every 10 m square comes from two textures:
+//   uTexA: colour (rgb) and glow (a);   uTexT: fire arrival time, packed into two bytes (units of 0.02 min)
+const TERRAIN_VS = `
+varying vec2 vUv; varying vec3 vN; varying float vH; varying vec2 vXZ;
+void main() {
+  vXZ = position.xz; vUv = uv; vH = position.y;
+  vN = normalize(mat3(modelMatrix) * normal);
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+const LIGHT_FS = `
+uniform vec3 uSun; uniform float uLight; uniform float uAmb;
+vec3 shade(vec3 alb, vec3 n, float glow) {
+  float dif = max(dot(normalize(n), uSun), 0.0);
+  vec3 c = alb * (uAmb + uLight * dif);
+  return c + vec3(1.0, 0.33, 0.05) * glow * 1.8 + vec3(1.0, 0.8, 0.35) * pow(glow, 3.0) * 1.4;
+}`;
+const TERRAIN_FS = LIGHT_FS + `
+uniform sampler2D uTexA; uniform sampler2D uTexT; uniform float uTime;
+uniform float uNow; uniform float uT0; uniform float uContour; uniform float uShowTime; uniform float uTopo; uniform float uSpeck; uniform float uGrid; uniform float uGridDX; uniform float uGridOff;
+varying vec2 vUv; varying vec3 vN; varying float vH; varying vec2 vXZ;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float vnoise(vec2 p) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+// colours of the fire map: early = purple, recent = yellow
+vec3 fireMapColour(float t) {
+  t = clamp(t, 0.0, 1.0) * 4.0;
+  vec3 c0 = vec3(0.267, 0.005, 0.329), c1 = vec3(0.231, 0.322, 0.545), c2 = vec3(0.129, 0.569, 0.549), c3 = vec3(0.369, 0.788, 0.384), c4 = vec3(0.992, 0.906, 0.145);
+  vec3 c = t < 1.0 ? mix(c0, c1, t) : t < 2.0 ? mix(c1, c2, t - 1.0) : t < 3.0 ? mix(c2, c3, t - 2.0) : mix(c3, c4, t - 3.0);
+  return pow(c, vec3(2.2)) * 0.9;
+}
+float lineMask(float v, float px) {
+  float fw = max(fwidth(v), 1e-5);
+  return 1.0 - clamp(abs(fract(v - 0.5) - 0.5) / fw / px, 0.0, 1.0);
+}
+void main() {
+  vec4 a = texture2D(uTexA, vUv);
+  vec4 tt = texture2D(uTexT, vUv);
+  float vT = (tt.r * 65280.0 + tt.g * 255.0) * 0.02;
+  bool mapped = uShowTime > 0.5 && vT < uNow;
+  vec3 alb = (mapped ? fireMapColour((vT - uT0) / max(uNow - uT0, 1.0)) : a.rgb) * (1.0 - uTopo * lineMask(vH / 50.0, 1.0));
+  // burning ground flickers, square by square
+  vec2 cell = floor(vXZ / uGridDX);
+  float flick = 0.8 + 0.2 * sin(uTime * 9.0 + hash(cell) * 6.2832) * sin(uTime * 5.3 + hash(cell + 7.0) * 6.2832);
+  // glowing ground is broken into patches of embers (only noticeable when standing in the landscape)
+  float n = 0.6 * vnoise(vXZ / 2.5) + 0.4 * vnoise(vXZ / 0.9);
+  float g = a.a * flick * mix(1.0, 0.1 + 2.2 * smoothstep(0.5, 0.85, n), uSpeck);
+  vec3 c = shade(alb, vN, g);
+  if (mapped) c = mix(c, vec3(1.0), 0.85 * lineMask((vT - uT0) / uContour, 1.5));
+  if (uGrid > 0.0) {      // edges of the model's grid squares
+    float m = max(lineMask(vXZ.x / uGridDX + uGridOff, 1.0), lineMask(vXZ.y / uGridDX + uGridOff, 1.0));
+    c = mix(c, vec3(0.02), uGrid * m);
+  }
+  gl_FragColor = vec4(c, 1.0);
+  #include <colorspace_fragment>
+}`;
+const TREE_VS = `
+attribute float part; attribute vec3 iCol; attribute float iGlow; attribute float iBurn;
+uniform float uTime;
+varying vec3 vAlb; varying float vGlow; varying vec3 vN;
+void main() {
+  vec3 p = position;
+  if (part > 0.5) p = mix(p, vec3(0.0, 0.52, 0.0), iBurn * 0.85);   // burnt crowns shrivel to bare trunks
+  vAlb = part > 0.5 ? iCol : mix(vec3(0.045, 0.025, 0.012), vec3(0.01), iBurn);
+  float flick = 0.8 + 0.2 * sin(uTime * 8.0 + instanceMatrix[3].x * 0.37 + instanceMatrix[3].z * 0.71);
+  vGlow = (part > 0.5 ? iGlow : iGlow * 0.5) * flick;
+  mat4 m = modelMatrix * instanceMatrix;
+  vN = mat3(m) * normal;
+  gl_Position = projectionMatrix * viewMatrix * m * vec4(p, 1.0);
+}`;
+const TREE_FS = LIGHT_FS + `
+varying vec3 vAlb; varying float vGlow; varying vec3 vN;
+void main() {
+  gl_FragColor = vec4(shade(vAlb, vN, vGlow), 1.0);
+  #include <colorspace_fragment>
+}`;
+// Houses: walls (part 0) and roof (part 1). A burning house glows; a lost house is a low black ruin.
+// On the tabletop houses are drawn larger than life (uBig) so they can be seen.
+const HOUSE_VS = `
+attribute float part; attribute vec3 iCol; attribute float iGlow; attribute float iBurn;
+uniform float uTime; uniform float uBig;
+varying vec3 vAlb; varying float vGlow; varying vec3 vN;
+void main() {
+  vec3 p = position * uBig;
+  p.y *= mix(1.0, 0.22, smoothstep(0.5, 1.0, iBurn));
+  vec3 base = part > 0.5 ? vec3(0.30, 0.09, 0.06) + 0.1 * iCol : iCol;
+  vAlb = mix(base, vec3(0.012), clamp(iBurn * 1.3, 0.0, 1.0));
+  float flick = 0.75 + 0.25 * sin(uTime * 10.0 + instanceMatrix[3].x * 0.9 + instanceMatrix[3].z * 0.5);
+  vGlow = iGlow * flick;
+  mat4 m = modelMatrix * instanceMatrix;
+  vN = mat3(m) * normal;
+  gl_Position = projectionMatrix * viewMatrix * m * vec4(p, 1.0);
+}`;
+// Trails and roads: ribbons laid over the land. They are widened and lifted a little on the tabletop.
+const RIBBON_VS = `
+attribute vec3 side;
+uniform float uWiden; uniform float uLift;
+void main() {
+  vec3 p = position + side * uWiden; p.y += uLift;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+}`;
+const RIBBON_FS = `
+uniform vec3 uCol; uniform float uBright;
+void main() {
+  gl_FragColor = vec4(uCol * uBright, 1.0);
+  #include <colorspace_fragment>
+}`;
+const PT_VS = `
+attribute float aSize; attribute vec4 aCol;
+uniform float uScale; uniform float uHalfH; uniform float uMaxPx; uniform float uMinPx;
+varying vec4 vCol;
+void main() {
+  vec4 mv = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float dist = max(-mv.z, 0.01);
+  float px = aSize * uScale * projectionMatrix[1][1] * uHalfH / dist;
+  vCol = aCol;
+  vCol.a *= smoothstep(0.08, 0.45, dist);     // fade particles right in front of your eyes
+  gl_PointSize = clamp(px, uMinPx, uMaxPx);
+}`;
+const PT_FS = `
+uniform float uSoft; varying vec4 vCol;
+void main() {
+  vec2 q = gl_PointCoord * 2.0 - 1.0;
+  float r2 = dot(q, q);
+  if (r2 > 1.0) discard;
+  float a = uSoft > 0.5 ? (1.0 - r2) * (1.0 - r2) : exp(-4.0 * r2);
+  gl_FragColor = vec4(vCol.rgb, vCol.a * a);
+  #include <colorspace_fragment>
+}`;
+
+// A pool of point particles (flames, smoke, sparks)
+class Particles {
+  constructor(max, o) {
+    this.max = max; this.n = 0; this.acc = 0; this.color = o.color; this.drag = o.drag || 0; this.grav = o.grav || 0;
+    this.p = new Float32Array(max * 3); this.v = new Float32Array(max * 3);
+    this.age = new Float32Array(max); this.life = new Float32Array(max);
+    this.s0 = new Float32Array(max); this.s1 = new Float32Array(max); this.k = new Float32Array(max);
+    const g = new THREE.BufferGeometry();
+    this.aPos = new THREE.BufferAttribute(new Float32Array(max * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.aSize = new THREE.BufferAttribute(new Float32Array(max), 1).setUsage(THREE.DynamicDrawUsage);
+    this.aCol = new THREE.BufferAttribute(new Float32Array(max * 4), 4).setUsage(THREE.DynamicDrawUsage);
+    g.setAttribute('position', this.aPos); g.setAttribute('aSize', this.aSize); g.setAttribute('aCol', this.aCol);
+    g.setDrawRange(0, 0);
+    this.mat = new THREE.ShaderMaterial({
+      uniforms: { uScale: { value: 1 }, uHalfH: HALFH, uMaxPx: { value: o.maxPx || 300 },
+                  uMinPx: { value: o.minPx || 0 }, uSoft: { value: o.soft ? 1 : 0 } },
+      vertexShader: PT_VS, fragmentShader: PT_FS, transparent: true, depthWrite: false,
+      blending: o.additive ? THREE.AdditiveBlending : THREE.NormalBlending
+    });
+    this.obj = new THREE.Points(g, this.mat);
+    this.obj.frustumCulled = false; this.obj.renderOrder = o.order || 0;
+    this.out = [0, 0, 0, 0];
+  }
+  spawn(x, y, z, vx, vy, vz, life, s0, s1, k) {
+    if (this.n >= this.max) return;
+    const i = this.n++, i3 = 3 * i;
+    this.p[i3] = x; this.p[i3 + 1] = y; this.p[i3 + 2] = z;
+    this.v[i3] = vx; this.v[i3 + 1] = vy; this.v[i3 + 2] = vz;
+    this.age[i] = 0; this.life[i] = life; this.s0[i] = s0; this.s1[i] = s1; this.k[i] = k || 0;
+  }
+  update(dt) {
+    const P = this.p, V = this.v, pos = this.aPos.array, siz = this.aSize.array, col = this.aCol.array, o = this.out;
+    const damp = Math.max(0, 1 - this.drag * dt);
+    let i = 0;
+    while (i < this.n) {
+      this.age[i] += dt;
+      if (this.age[i] >= this.life[i]) {        // remove by moving the last particle into this slot
+        const j = --this.n;
+        if (j !== i) {
+          for (let a = 0; a < 3; a++) { P[3 * i + a] = P[3 * j + a]; V[3 * i + a] = V[3 * j + a]; }
+          this.age[i] = this.age[j]; this.life[i] = this.life[j]; this.s0[i] = this.s0[j]; this.s1[i] = this.s1[j]; this.k[i] = this.k[j];
+        }
+        continue;
+      }
+      const i3 = 3 * i;
+      V[i3 + 1] -= this.grav * dt;
+      V[i3] *= damp; V[i3 + 1] *= damp; V[i3 + 2] *= damp;
+      P[i3] += V[i3] * dt; P[i3 + 1] += V[i3 + 1] * dt; P[i3 + 2] += V[i3 + 2] * dt;
+      pos[i3] = P[i3]; pos[i3 + 1] = P[i3 + 1]; pos[i3 + 2] = P[i3 + 2];
+      const s = this.age[i] / this.life[i];
+      siz[i] = this.s0[i] + (this.s1[i] - this.s0[i]) * s;
+      this.color(s, this.k[i], o);
+      col[4 * i] = o[0]; col[4 * i + 1] = o[1]; col[4 * i + 2] = o[2]; col[4 * i + 3] = o[3];
+      i++;
+    }
+    this.obj.geometry.setDrawRange(0, this.n);
+    this.aPos.needsUpdate = true; this.aSize.needsUpdate = true; this.aCol.needsUpdate = true;
+  }
+}
+
+// Particle colours as they age (s runs from 0 to 1)
+function fireColor(s, k, o) {
+  if (s < 0.2) { const t = s / 0.2; o[0] = 1; o[1] = 0.92 - 0.37 * t; o[2] = 0.6 - 0.45 * t; }
+  else { const t = (s - 0.2) / 0.8; o[0] = 1 - 0.55 * t; o[1] = 0.55 - 0.5 * t; o[2] = 0.15 - 0.15 * t; }
+  o[3] = 0.85 * Math.pow(1 - s, 1.3) * (0.7 + 0.3 * k);
+}
+let NIGHT = 0;
+function smokeColor(s, k, o) {
+  const dark = k;                                          // forest smoke is darker
+  let g = (0.5 - 0.22 * dark) * (1 - 0.8 * NIGHT);
+  o[0] = g * 1.04; o[1] = g; o[2] = g * 0.93;
+  if (NIGHT > 0 && s < 0.35) {                             // at night, the base of the plume glows orange
+    const t = (1 - s / 0.35) * NIGHT;
+    o[0] += 0.75 * t; o[1] += 0.25 * t; o[2] += 0.04 * t;
+  }
+  o[3] = 0.28 * Math.min(1, s * 7) * (1 - s);
+}
+function sparkColor(s, k, o) {
+  const f = 0.6 + 0.4 * Math.sin(40 * s + 20 * k);
+  o[0] = 1; o[1] = 0.45 + 0.3 * k; o[2] = 0.1; o[3] = (1 - s) * f;
+}
+
+// Unit tree: a thin trunk and a low-polygon crown (part = 0 trunk, 1 crown)
+function treeGeometry() {
+  const parts = [[new THREE.CylinderGeometry(0.014, 0.028, 0.56, 4, 1, true).translate(0, 0.28, 0), 0],
+                 [new THREE.IcosahedronGeometry(0.34, 0).scale(1, 0.85, 1).translate(0, 0.68, 0), 1]];
+  const pos = [], nor = [], part = [];
+  for (const [g0, p] of parts) {
+    const g = g0.index ? g0.toNonIndexed() : g0;
+    g.computeVertexNormals();
+    pos.push(...g.attributes.position.array); nor.push(...g.attributes.normal.array);
+    for (let i = 0; i < g.attributes.position.count; i++) part.push(p);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('part', new THREE.Float32BufferAttribute(part, 1));
+  return g;
+}
+
+// Unit house, about 12 m x 8 m: walls and a gable roof
+function houseGeometry() {
+  const pos = [], part = [];
+  const quad = (a, b, c, d, p) => { pos.push(...a, ...b, ...c, ...a, ...c, ...d); for (let k = 0; k < 6; k++) part.push(p); };
+  const tri = (a, b, c, p) => { pos.push(...a, ...b, ...c); for (let k = 0; k < 3; k++) part.push(p); };
+  const X = 6, Z = 4, H = 3.2, R = 5.8, E = 0.7;
+  const v = (x, y, z) => [x, y, z];
+  quad(v(-X, 0, Z), v(X, 0, Z), v(X, H, Z), v(-X, H, Z), 0);       // south wall
+  quad(v(X, 0, -Z), v(-X, 0, -Z), v(-X, H, -Z), v(X, H, -Z), 0);   // north wall
+  quad(v(X, 0, Z), v(X, 0, -Z), v(X, H, -Z), v(X, H, Z), 0);       // east wall
+  quad(v(-X, 0, -Z), v(-X, 0, Z), v(-X, H, Z), v(-X, H, -Z), 0);   // west wall
+  tri(v(X, H, Z), v(X, H, -Z), v(X, R, 0), 0);                     // gable ends
+  tri(v(-X, H, -Z), v(-X, H, Z), v(-X, R, 0), 0);
+  quad(v(-X - E, H - 0.4, Z + E), v(X + E, H - 0.4, Z + E), v(X + E, R, 0), v(-X - E, R, 0), 1);     // roof, south slope
+  quad(v(X + E, H - 0.4, -Z - E), v(-X - E, H - 0.4, -Z - E), v(-X - E, R, 0), v(X + E, R, 0), 1);   // roof, north slope
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('part', new THREE.Float32BufferAttribute(part, 1));
+  g.computeVertexNormals();
+  return g;
+}
+
+const WORLD = { obj: null, boost: 2.5, comp: null };
+const _inv = new THREE.Matrix4(), _o = new THREE.Vector3(), _d = new THREE.Vector3();
+// Where does a pointer ray hit the land? Returns model coordinates (metres) or null.
+function rayHitTerrain(ray) {
+  const w = WORLD.obj; if (!w) return null;
+  w.updateMatrixWorld(true); _inv.copy(w.matrixWorld).invert();
+  _o.copy(ray.origin).applyMatrix4(_inv); _d.copy(ray.direction).transformDirection(_inv);
+  let t0 = 0, t1 = 30000;
+  const slab = (o, d, lo, hi) => {
+    if (Math.abs(d) < 1e-9) { if (o < lo || o > hi) t0 = Infinity; return; }
+    let a = (lo - o) / d, b = (hi - o) / d; if (a > b) { const s = a; a = b; b = s; }
+    t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+  };
+  slab(_o.x, _d.x, -HALF, HALF); slab(_o.z, _d.z, -HALF, HALF); slab(_o.y, _d.y, -5, 700);
+  if (!(t0 < t1)) return null;
+  const at = (t) => _o.y + _d.y * t - heightAt(_o.x + _d.x * t, _o.z + _d.z * t);
+  if (at(t0) < 0) return null;
+  const step = 5;
+  let prev = t0;
+  for (let t = t0 + step; t <= t1 + step; t += step) {
+    const tt = Math.min(t, t1);
+    if (at(tt) < 0) {
+      let a = prev, b = tt;
+      for (let k = 0; k < 12; k++) { const m = (a + b) / 2; if (at(m) < 0) b = m; else a = m; }
+      const x = _o.x + _d.x * b, z = _o.z + _d.z * b;
+      return { x, z, y: heightAt(x, z) };
+    }
+    prev = tt;
+    if (tt === t1) break;
+  }
+  return null;
+}
+
+// Smooth a drawn line (Chaikin corner cutting) and add points so it follows the ground closely
+function smoothLine(pts) {
+  let p = pts;
+  for (let it = 0; it < 2 && p.length > 2; it++) {
+    const q = [p[0]];
+    for (let k = 0; k < p.length - 1; k++) {
+      const a = p[k], b = p[k + 1];
+      q.push([0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]], [0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]]);
+    }
+    q.push(p[p.length - 1]); p = q;
+  }
+  const out = [p[0]];
+  for (let k = 1; k < p.length; k++) {
+    const a = p[k - 1], b = p[k], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 15));
+    for (let s = 1; s <= n; s++) out.push([a[0] + (b[0] - a[0]) * s / n, a[1] + (b[1] - a[1]) * s / n]);
+  }
+  return out;
+}
+
+AFRAME.registerComponent('fire-world', {
+  init: function () {
+    WORLD.obj = this.el.object3D; WORLD.comp = this;
+    const g = this.g = new THREE.Group();
+    this.rib = { uWiden: { value: 1 }, uLift: { value: 0.3 }, uBright: { value: 1 } };
+    this.ribbons = [];
+    this.buildTerrain(); this.buildSkirt(); this.buildTrees(); this.buildHouses(); this.buildParticles();
+    this.buildStreaks(); this.buildWind(); this.buildCompass(); this.buildRings(); this.buildOverlays();
+    this.el.setObject3D('mesh', g);
+    this.tv = -1; this.fv = -1; this.lv = -1; this.hv = -1; this.treeDirty = true; this.treeT = 0; this.terrT = 0; this.cellT = 0;
+    this.grassC = new THREE.Color(); this.tmpC = new THREE.Color(); this.tmpC2 = new THREE.Color();
+    this.seen = new WeakSet(); this.v2 = new THREE.Vector2(); this.tv3 = new THREE.Vector3();
+  },
+
+  // ---------- Land surface: a smooth mesh, coloured from textures holding the state of every square ----------
+  buildTerrain: function () {
+    const M = this.M = 256, n = (M + 1) * (M + 1), pos = new Float32Array(n * 3), uv = new Float32Array(n * 2);
+    for (let j = 0; j <= M; j++) for (let i = 0; i <= M; i++) {
+      const v = j * (M + 1) + i;
+      pos[3 * v] = -L / 2 + L * i / M; pos[3 * v + 2] = -L / 2 + L * j / M;
+      uv[2 * v] = i / M; uv[2 * v + 1] = j / M;
+    }
+    const idx = new Uint32Array(6 * M * M); let k = 0;
+    for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
+      const a = j * (M + 1) + i;
+      idx[k++] = a; idx[k++] = a + M + 1; idx[k++] = a + 1;
+      idx[k++] = a + 1; idx[k++] = a + M + 1; idx[k++] = a + M + 2;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    geo.setIndex(new THREE.BufferAttribute(idx, 1));
+    this.tGeo = geo;
+    const tex = (data, srgb) => {
+      const t = new THREE.DataTexture(data, N, N, THREE.RGBAFormat, THREE.UnsignedByteType);
+      t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearFilter; t.generateMipmaps = false;
+      t.needsUpdate = true; return t;
+    };
+    this.dA = new Uint8Array(N * N * 4); this.dT = new Uint8Array(N * N * 4).fill(255);
+    this.texA = tex(this.dA, true); this.texT = tex(this.dT, false);
+    UNI.uTexA.value = this.texA; UNI.uTexT.value = this.texT;
+    const mat = new THREE.ShaderMaterial({ uniforms: UNI, vertexShader: TERRAIN_VS, fragmentShader: TERRAIN_FS });
+    this.terrain = new THREE.Mesh(geo, mat);
+    this.terrain.frustumCulled = false;
+    this.g.add(this.terrain);
+    this.fullDirty = true; this.treeFull = true; this.crisp = false;
+  },
+  // Sides and base of the tabletop model, like a cut-away block of earth
+  buildSkirt: function () {
+    const M = this.M, P = M + 1, n = 4 * P, pos = new Float32Array(n * 2 * 3), col = new Float32Array(n * 2 * 3), idx = [];
+    this.edge = [];
+    for (let i = 0; i < P; i++) this.edge.push(i);                       // north edge
+    for (let j = 0; j < P; j++) this.edge.push(j * P + M);               // east
+    for (let i = M; i >= 0; i--) this.edge.push(M * P + i);              // south
+    for (let j = M; j >= 0; j--) this.edge.push(j * P);                  // west
+    const top = lin('#6e5236'), bot = lin('#241a12'), side = [0.75, 0.95, 0.6, 0.85];
+    for (let k = 0; k < n; k++) {
+      const s = side[Math.floor(k / P)];
+      col.set([top.r * s, top.g * s, top.b * s], 6 * k);
+      col.set([bot.r * s, bot.g * s, bot.b * s], 6 * k + 3);
+      if (k % P < M) { const a = 2 * k; idx.push(a, a + 1, a + 2, a + 2, a + 1, a + 3); }
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setIndex(idx);
+    this.skirtGeo = geo;
+    this.skirtMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide });
+    const skirt = new THREE.Mesh(geo, this.skirtMat); skirt.frustumCulled = false;
+    const base = new THREE.Mesh(new THREE.PlaneGeometry(L, L).rotateX(Math.PI / 2),
+                                new THREE.MeshBasicMaterial({ color: '#17110c' }));
+    base.position.y = -70;
+    this.skirt = skirt; this.base = base;
+    this.g.add(skirt, base);
+  },
+  // Called when the map size changes: rebuild everything that depends on the grid
+  rebuildGrid: function () {
+    for (const m of [this.terrain, this.skirt, this.base, this.trees]) { this.g.remove(m); m.geometry.dispose(); }
+    this.texA.dispose(); this.texT.dispose();
+    this.buildTerrain(); this.buildSkirt(); this.buildTrees();
+    SIM.tboxFull = true; this.hMin = undefined;
+    this.tv = -1; this.fv = -1; this.lv = -1; this.hv = -1; this.treeDirty = true;
+    for (let k = 0; k < this.nStreak; k++) this.respawnStreak(k, true);
+  },
+  // Set the heights and slopes of the land mesh: all of it, or just the part that was reshaped
+  updateTerrain: function () {
+    const M = this.M, P = M + 1, e = L / M, pos = this.tGeo.attributes.position.array;
+    if (!this.tGeo.attributes.normal) this.tGeo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(P * P * 3), 3));
+    const nor = this.tGeo.attributes.normal.array, box = SIM.tboxFull ? null : SIM.tbox;
+    let i0 = 0, i1 = M, j0 = 0, j1 = M;
+    if (box) {
+      i0 = clamp(Math.floor((box[0] + L / 2) / e), 0, M); i1 = clamp(Math.ceil((box[2] + L / 2) / e), 0, M);
+      j0 = clamp(Math.floor((box[1] + L / 2) / e), 0, M); j1 = clamp(Math.ceil((box[3] + L / 2) / e), 0, M);
+    }
+    let m = box ? (this.hMin === undefined ? Infinity : this.hMin) : Infinity;
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const v = 3 * (j * P + i), x = pos[v], z = pos[v + 2], y = heightAt(x, z);
+      pos[v + 1] = y; if (y < m) m = y;
+      const nx = heightAt(x - e, z) - heightAt(x + e, z), nz = heightAt(x, z - e) - heightAt(x, z + e), il = 1 / Math.hypot(nx, 2 * e, nz);
+      nor[v] = nx * il; nor[v + 1] = 2 * e * il; nor[v + 2] = nz * il;
+    }
+    this.hMin = m; SIM.tbox = null; SIM.tboxFull = false;
+    this.tGeo.attributes.position.needsUpdate = true; this.tGeo.attributes.normal.needsUpdate = true;
+    const sp = this.skirtGeo.attributes.position.array;
+    this.edge.forEach((v, k) => {
+      const x = pos[3 * v], z = pos[3 * v + 2];
+      sp.set([x, pos[3 * v + 1], z, x, -70, z], 6 * k);
+    });
+    this.skirtGeo.attributes.position.needsUpdate = true;
+  },
+
+  // ---------- Trees on forest squares ----------
+  buildTrees: function () {
+    const geo = treeGeometry(), max = this.maxTrees = 18000;
+    this.iCol = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.iGlow = new THREE.InstancedBufferAttribute(new Float32Array(max), 1).setUsage(THREE.DynamicDrawUsage);
+    this.iBurn = new THREE.InstancedBufferAttribute(new Float32Array(max), 1).setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('iCol', this.iCol); geo.setAttribute('iGlow', this.iGlow); geo.setAttribute('iBurn', this.iBurn);
+    const mat = new THREE.ShaderMaterial({ uniforms: UNI, vertexShader: TREE_VS, fragmentShader: TREE_FS });
+    this.trees = new THREE.InstancedMesh(geo, mat, max);
+    this.trees.count = 0; this.trees.frustumCulled = false;
+    this.treeCell = new Int32Array(max); this.treeVar = new Float32Array(max); this.cellTree = new Int32Array(N * N).fill(-1);
+    this.g.add(this.trees);
+  },
+  layoutTrees: function () {
+    const rnd = mulberry32(3), m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(),
+          s = new THREE.Vector3(), Y = new THREE.Vector3(0, 1, 0);
+    let forest = 0;
+    for (let c = 0; c < N * N; c++) if (SIM.fuel[c] === FOREST) forest++;
+    // about 14 trees per hectare, thinned on big forests so the headset can keep up
+    const prob = Math.min(0.14, 17000 / Math.max(1, forest));
+    const wide = clamp(Math.sqrt(0.14 / prob), 1, 1.5);      // fewer trees get broader crowns, so the forest still looks closed
+    let n = 0;
+    this.cellTree.fill(-1);
+    for (let c = 0; c < N * N; c++) {
+      if (SIM.fuel[c] !== FOREST) continue;
+      const r1 = rnd();
+      if (r1 > prob || n >= this.maxTrees) continue;
+      const r2 = rnd(), r3 = rnd(), r4 = rnd(), r5 = rnd(), r6 = rnd();
+      const x = cellX(c % N) + (r2 - 0.5) * DX * 0.8, z = cellX((c / N) | 0) + (r3 - 0.5) * DX * 0.8;
+      const H = 13 + 13 * r4, W = H * 0.9 * wide;
+      p.set(x, heightAt(x, z) - 0.5, z); q.setFromAxisAngle(Y, r6 * 6.28); s.set(W, H, W);
+      m.compose(p, q, s); this.trees.setMatrixAt(n, m);
+      this.treeCell[n] = c; this.cellTree[c] = n; this.treeVar[n] = r5; n++;
+    }
+    this.trees.count = n;
+    this.trees.instanceMatrix.needsUpdate = true;
+    this.treeFull = true;
+  },
+
+  // ---------- Houses ----------
+  buildHouses: function () {
+    const geo = houseGeometry(), max = 400;
+    this.hCol = new THREE.InstancedBufferAttribute(new Float32Array(max * 3), 3).setUsage(THREE.DynamicDrawUsage);
+    this.hGlow = new THREE.InstancedBufferAttribute(new Float32Array(max), 1).setUsage(THREE.DynamicDrawUsage);
+    this.hBurn = new THREE.InstancedBufferAttribute(new Float32Array(max), 1).setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('iCol', this.hCol); geo.setAttribute('iGlow', this.hGlow); geo.setAttribute('iBurn', this.hBurn);
+    const mat = new THREE.ShaderMaterial({ uniforms: UNI, vertexShader: HOUSE_VS, fragmentShader: TREE_FS, side: THREE.DoubleSide });
+    this.houses = new THREE.InstancedMesh(geo, mat, max);
+    this.houses.count = 0; this.houses.frustumCulled = false;
+    this.g.add(this.houses);
+    this.wallC = ['#e9e2d0', '#d9dde2', '#cfc4a8', '#e3d3c0', '#c9d3c6'].map(lin);
+  },
+  layoutHouses: function () {
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(1, 1, 1),
+          Y = new THREE.Vector3(0, 1, 0), col = this.hCol.array;
+    SIM.houses.forEach((h, k) => {
+      p.set(h.x, heightAt(h.x, h.z) - 0.3, h.z); q.setFromAxisAngle(Y, h.rot);
+      m.compose(p, q, s); this.houses.setMatrixAt(k, m);
+      const c = this.wallC[(k * 7 + 3) % this.wallC.length];
+      col[3 * k] = c.r; col[3 * k + 1] = c.g; col[3 * k + 2] = c.b;
+    });
+    this.houses.count = SIM.houses.length;
+    this.houses.instanceMatrix.needsUpdate = true; this.hCol.needsUpdate = true;
+  },
+  updateHouses: function () {
+    const gl = this.hGlow.array, br = this.hBurn.array;
+    SIM.houses.forEach((h, k) => {
+      if (h.state === 1) { const a = (SIM.now - h.t) / HOUSE_BURN; gl[k] = 0.5 - 0.15 * a; br[k] = 0.75 * a; }
+      else { gl[k] = 0; br[k] = h.state === 2 ? 1 : 0; }
+    });
+    this.hGlow.needsUpdate = true; this.hBurn.needsUpdate = true;
+  },
+
+  // ---------- Trails and roads: ribbons laid over the land ----------
+  buildLines: function () {
+    for (const m of this.ribbons) { this.g.remove(m); m.geometry.dispose(); }
+    this.ribbons = [];
+    const make = (type, hw, colour, order) => {
+      const pos = [], side = [], idx = [];
+      for (const line of SIM.lines) {
+        if (line.type !== type || line.pts.length < 2) continue;
+        const p = smoothLine(line.pts), base = pos.length / 3;
+        for (let k = 0; k < p.length; k++) {
+          const a = p[Math.max(0, k - 1)], b = p[Math.min(p.length - 1, k + 1)];
+          const len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, nx = -(b[1] - a[1]) / len, nz = (b[0] - a[0]) / len;
+          const x = p[k][0], z = p[k][1], y = heightAt(x, z);
+          for (const sgn of [1, -1]) {
+            pos.push(x, y, z);
+            side.push(sgn * nx * hw, heightAt(x + sgn * nx * hw, z + sgn * nz * hw) - y, sgn * nz * hw);
+          }
+          if (k) { const q = base + 2 * k; idx.push(q - 2, q - 1, q, q, q - 1, q + 1); }
+        }
+      }
+      if (!idx.length) return;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      geo.setAttribute('side', new THREE.Float32BufferAttribute(side, 3));
+      geo.setIndex(idx);
+      const mat = new THREE.ShaderMaterial({
+        uniforms: { uCol: { value: lin(colour) }, uWiden: this.rib.uWiden, uLift: this.rib.uLift, uBright: this.rib.uBright },
+        vertexShader: RIBBON_VS, fragmentShader: RIBBON_FS, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -2 * order, polygonOffsetUnits: -2 * order
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.frustumCulled = false; mesh.renderOrder = order;
+      this.g.add(mesh); this.ribbons.push(mesh);
+    };
+    make('trail', 2.5, '#d2b98f', 1);
+    make('road', 6, '#33363b', 1);
+    make('road', 0.45, '#e6dfc6', 2);      // centre line
+  },
+  buildParticles: function () {
+    this.smoke = new Particles(2200, { color: smokeColor, soft: true, order: 3, maxPx: 420 });
+    this.fire = new Particles(3200, { color: fireColor, additive: true, order: 4, maxPx: 300, minPx: 1.5 });
+    this.sparks = new Particles(1500, { color: sparkColor, additive: true, order: 5, maxPx: 40, minPx: 2, grav: 8, drag: 0.15 });
+    this.brands = new Particles(200, { color: (s, k, o) => { o[0] = 1; o[1] = 0.75; o[2] = 0.3; o[3] = 1; }, additive: true, order: 6, maxPx: 60, minPx: 3.5 });
+    this.g.add(this.smoke.obj, this.fire.obj, this.sparks.obj, this.brands.obj);
+  },
+
+  // ---------- Wind streaks, wind arrow and compass letters ----------
+  buildStreaks: function () {
+    const S = this.nStreak = 110;
+    this.st = { x: new Float32Array(S), z: new Float32Array(S), y: new Float32Array(S), age: new Float32Array(S), life: new Float32Array(S) };
+    for (let k = 0; k < S; k++) this.respawnStreak(k, true);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(S * 6), 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(S * 6), 3).setUsage(THREE.DynamicDrawUsage));
+    this.streaks = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true,
+                                          blending: THREE.AdditiveBlending, depthWrite: false }));
+    this.streaks.frustumCulled = false; this.streaks.renderOrder = 2;
+    this.g.add(this.streaks);
+  },
+  respawnStreak: function (k, anyAge) {
+    const s = this.st;
+    s.x[k] = (Math.random() * 2 - 1) * HALF; s.z[k] = (Math.random() * 2 - 1) * HALF;
+    s.y[k] = 25 + Math.random() * 90; s.life[k] = 2.5 + Math.random() * 3;
+    s.age[k] = anyAge ? Math.random() * s.life[k] : 0;
+  },
+  buildWind: function () {
+    const sh = new THREE.Shape();
+    sh.moveTo(0, -0.12); sh.lineTo(0.62, -0.12); sh.lineTo(0.62, -0.3); sh.lineTo(1, 0);
+    sh.lineTo(0.62, 0.3); sh.lineTo(0.62, 0.12); sh.lineTo(0, 0.12); sh.lineTo(0, -0.12);
+    const geo = new THREE.ShapeGeometry(sh).rotateX(-Math.PI / 2);
+    this.windArrow = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: '#9fd3ff', transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
+    this.windArrow.renderOrder = 8;
+    this.windLabel = makeLabelSprite('Wind', '#cfe8ff', 1500, 62);
+    this.windLabel.material.depthTest = true;       // so it does not show through the panels
+    this.g.add(this.windArrow, this.windLabel);
+  },
+  buildCompass: function () {
+    this.compass = new THREE.Group();
+    this.compassDirs = [['N', 0, -1], ['E', 1, 0], ['S', 0, 1], ['W', -1, 0]];
+    this.compassDirs.forEach(([t]) => {
+      const sp = makeLabelSprite(t, t === 'N' ? '#ffd166' : '#d8e2ee', 1400, 90);
+      sp.material.depthTest = true; this.compass.add(sp);
+    });
+    this.g.add(this.compass);
+  },
+  buildRings: function () {
+    this.rings = [0, 1, 2].map(() => {
+      const r = new THREE.Mesh(new THREE.RingGeometry(0.82, 1, 48).rotateX(-Math.PI / 2),
+                               new THREE.MeshBasicMaterial({ color: '#ffd166', transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }));
+      r.renderOrder = 30; r.visible = false; this.g.add(r); return r;
+    });
+  },
+  setRing: function (k, hit, radius, color) {
+    const r = this.rings[k];
+    if (!hit) { r.visible = false; return; }
+    r.visible = true; r.position.set(hit.x, hit.y + 3, hit.z);
+    r.scale.setScalar(radius); r.material.color.set(color);
+  },
+
+  buildOverlays: function () {
+    const sh = new THREE.Shape();      // flat arrow, 1 unit long along +x
+    sh.moveTo(0, -0.12); sh.lineTo(0.7, -0.12); sh.lineTo(0.7, -0.32); sh.lineTo(1, 0);
+    sh.lineTo(0.7, 0.32); sh.lineTo(0.7, 0.12); sh.lineTo(0, 0.12); sh.lineTo(0, -0.12);
+    const geo = new THREE.ShapeGeometry(sh).rotateX(-Math.PI / 2);
+    const arrowMesh = (col) => {
+      const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.92,
+                                side: THREE.DoubleSide, depthTest: false, depthWrite: false }));
+      m.renderOrder = 26; m.visible = false; this.g.add(m); return m;
+    };
+    // the 16 neighbour steps from one square, each labelled with its travel time
+    this.stencil = NB.map(() => {
+      const cv = document.createElement('canvas'); cv.width = 256; cv.height = 96;
+      const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, depthWrite: false }));
+      sp.renderOrder = 28; sp.visible = false; this.g.add(sp);
+      return { arrow: arrowMesh('#ffd166'), sp, cv, tex, txt: '' };
+    });
+    // arrows along the fire edge: speed and direction of spread
+    this.edgeArrows = [];
+    for (let k = 0; k < 40; k++) this.edgeArrows.push(arrowMesh('#5fe3ff'));
+    this.edgeT = 0;
+    this.slowC = lin('#7cc4ff'); this.fastC = lin('#ffb347');
+  },
+  updateOverlays: function (t) {
+    const v = SIM.view, s = this.el.object3D.scale.x, table = v.mode === 'table';
+    // ---- neighbour arrows (explainer "inside the model" steps) ----
+    const st = STEPS[SIM.step], showSt = table && SIM.mode === 'explain' && st.stencil && SIM.stencilCell >= 0;
+    const c0 = SIM.stencilCell;
+    if (showSt && !SIM.P) updateP();
+    const R0 = showSt && SIM.fuel[c0] ? FUELS[SIM.fuel[c0]].R0 * SIM.P.moist : 1;
+    NB.forEach((nb, k) => {
+      const o = this.stencil[k];
+      let show = showSt;
+      const i = c0 % N + nb.di, j = ((c0 / N) | 0) + nb.dj, b = j * N + i;
+      if (show && (i < 0 || j < 0 || i >= N || j >= N)) show = false;
+      const Rt = show ? spreadRate(c0, b, nb) : 0;
+      if (Rt <= 0) show = false;
+      o.arrow.visible = show; o.sp.visible = show;
+      if (!show) return;
+      const x0 = cellX(c0 % N), z0 = cellX((c0 / N) | 0), y0 = SIM.h[c0] + 1;
+      const len = nb.d - 4.5, f = clamp((Math.log(Rt / R0) + 1.6) / 3.2, 0, 1);
+      o.arrow.position.set(x0 + nb.ux * 2, y0, z0 + nb.uz * 2);
+      o.arrow.rotation.y = Math.atan2(-nb.uz, nb.ux);
+      o.arrow.scale.set(len, 1, 1.2);
+      o.arrow.material.color.lerpColors(this.slowC, this.fastC, f);
+      o.sp.position.set(x0 + nb.di * DX, SIM.h[b] + 3.5, z0 + nb.dj * DX);
+      o.sp.scale.set(6.5, 6.5 * 96 / 256, 1);
+      const time = nb.d / Rt, txt = time < 10 ? time.toFixed(1) + ' min' : Math.round(time) + ' min';
+      if (txt !== o.txt) {
+        o.txt = txt;
+        const g = o.cv.getContext('2d');
+        g.clearRect(0, 0, 256, 96);
+        g.fillStyle = 'rgba(8,14,24,0.78)'; roundRect(g, 4, 10, 248, 76, 24); g.fill();
+        g.fillStyle = '#ffffff'; g.font = `700 50px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+        g.fillText(txt, 128, 50); o.tex.needsUpdate = true;
+      }
+    });
+    // ---- arrows along the edge of the fire ----
+    const showE = SIM.params.arrows && SIM.started && table;
+    if (!showE) { for (const a of this.edgeArrows) a.visible = false; return; }
+    if (t - this.edgeT < 400) return;
+    this.edgeT = t;
+    const T = SIM.tIgn, now = SIM.now, spacing = Math.max(2.5 * DX, 0.09 / s);
+    const bins = new Map();
+    for (const c of SIM.flaming) {
+      if (now - T[c] > 2.5) continue;                      // only squares the fire reached recently
+      const x = cellX(c % N), z = cellX((c / N) | 0);
+      const key = Math.floor((x + HALF) / spacing) * 1000 + Math.floor((z + HALF) / spacing);
+      if (!bins.has(key)) bins.set(key, c);
+    }
+    const picks = [...bins.values()];
+    for (let k = picks.length - 1; k > 0; k--) { const r = (Math.random() * (k + 1)) | 0; [picks[k], picks[r]] = [picks[r], picks[k]]; }
+    let n = 0;
+    for (const c of picks) {
+      if (n >= this.edgeArrows.length) break;
+      // fit a plane to nearby arrival times: spread direction = gradient direction, speed = 1 / |gradient|
+      const ci = c % N, cj = (c / N) | 0;
+      let sxx = 0, sxz = 0, szz = 0, sxt = 0, szt = 0, m = 0;
+      for (let dj = -2; dj <= 2; dj++) for (let di = -2; di <= 2; di++) {
+        const i = ci + di, j = cj + dj;
+        if (i < 0 || j < 0 || i >= N || j >= N) continue;
+        const tt = T[j * N + i];
+        if (!isFinite(tt)) continue;
+        const dt = tt - T[c], x = di * DX, z = dj * DX;
+        sxx += x * x; sxz += x * z; szz += z * z; sxt += x * dt; szt += z * dt; m++;
+      }
+      const det = sxx * szz - sxz * sxz;
+      if (m < 5 || det <= 0) continue;
+      const gx = (szz * sxt - sxz * szt) / det, gz = (sxx * szt - sxz * sxt) / det, gm = Math.hypot(gx, gz);
+      if (gm < 1e-6) continue;
+      const speed = 1 / gm;                                 // metres per minute
+      // arrow length = distance covered in 10 minutes (less when zoomed in), kept within a readable size on the table
+      const len = clamp(speed * 10 / Math.sqrt(v.zoom), 0.03 / s, 0.35 / s);
+      const a = this.edgeArrows[n++], ux = gx / gm, uz = gz / gm;
+      a.visible = true;
+      a.position.set(cellX(ci), SIM.h[c] + 6, cellX(cj));
+      a.rotation.y = Math.atan2(-uz, ux);
+      a.scale.set(len, 1, 0.035 / s);
+    }
+    for (let k = n; k < this.edgeArrows.length; k++) this.edgeArrows[k].visible = false;
+  },
+
+  applyView: function () {
+    const v = SIM.view, o = this.el.object3D;
+    if (v.mode === 'table') {
+      const s = TABLE.width / L * v.zoom;
+      o.scale.setScalar(s); o.rotation.set(0, v.yaw, 0);
+      // when zoomed, lower the map so the lowest ground stays at table height rather than rising up to your face
+      const s0 = TABLE.width / L;
+      o.position.set(TABLE.x + v.panX, TABLE.y + 70 * s0 - (this.hMin || 0) * (s - s0), TABLE.z + v.panZ);
+    } else {
+      o.scale.setScalar(1); o.rotation.set(0, v.gyaw, 0);
+      const p = this.tv3.set(v.gx, heightAt(v.gx, v.gz), v.gz).applyAxisAngle(new THREE.Vector3(0, 1, 0), v.gyaw);
+      const stageY = this.el.parentEl ? this.el.parentEl.object3D.position.y : 0;
+      o.position.set(-p.x, -p.y - stageY, -p.z);
+    }
+  },
+
+  // ---------- Colours and glow of the squares, written into the land textures about 10 times a second ----------
+  // Usually only the burning squares are rewritten; everything is redrawn when the fuel or moisture changes.
+  // (The colours of the fire map are worked out on the graphics card from the arrival times.)
+  updateCells: function (t) {
+    const S = SIM, dA = this.dA, dT = this.dT, now = S.now, p = S.params;
+    const tc = this.tmpC;
+    const key = S.resets + '|' + S.fuelVer + '|' + p.moisture;
+    if (key !== this.cellKey) { this.cellKey = key; this.fullDirty = true; this.treeFull = true; }
+    const full = this.fullDirty;
+    if (full) this.fullDirty = false;
+    this.grassC.lerpColors(C.grassDry, C.grassGreen, clamp((p.moisture - 4) / 14, 0, 1));
+    const writeT = (c) => {
+      const T = S.state[c] !== 0 ? S.tIgn[c] : S.tTent[c];
+      const v = T < 1310 ? Math.round(T * 50) : 65535;       // unburnt squares next to the fire carry their expected arrival time
+      dT[4 * c] = v >> 8; dT[4 * c + 1] = v & 255;
+    };
+    const one = (c) => {
+      const f = S.fuel[c], st = S.state[c];
+      let col, gl = 0;
+      if (f === GRASS) col = this.grassC; else if (f === FOREST) col = C.forestFloor;
+      else { const w = S.bw[c]; col = w === TRAIL_W ? C.trail : w === ROAD_W ? C.road : C.cleared; }
+      if (st !== 0) {
+        const F = FUELS[f], age = now - S.tIgn[c], ash = f === FOREST ? C.ashForest : C.ashGrass;
+        if (st === 1 && age < F.flame) { col = tc.lerpColors(col, C.char, Math.min(1, 1.5 * age / F.flame)); gl = 0.9; }
+        else if (st === 1) { const k = (age - F.flame) / F.smoulder; col = tc.lerpColors(C.char, ash, k); gl = 0.45 * (1 - k) * (1 - k); }
+        else col = ash;
+      }
+      const o = 4 * c;
+      dA[o] = toByte(col.r); dA[o + 1] = toByte(col.g); dA[o + 2] = toByte(col.b); dA[o + 3] = (gl * 255) | 0;
+      writeT(c);
+    };
+    if (full) for (let c = 0; c < N * N; c++) one(c);
+    else {
+      for (const c of S.active) one(c);
+      for (const c of S.justBurnt) one(c);
+      for (const c of S.flaming) {                           // expected arrival times just ahead of the front
+        const ci = c % N, cj = (c / N) | 0;
+        for (let k = 0; k < NB.length; k++) {
+          const i = ci + NB[k].di, j = cj + NB[k].dj;
+          if (i < 0 || j < 0 || i >= N || j >= N) continue;
+          const b = j * N + i;
+          if (S.state[b] === 0) writeT(b);
+        }
+      }
+    }
+    this.texA.needsUpdate = true; this.texT.needsUpdate = true;
+  },
+  updateTrees: function () {
+    const S = SIM, n = this.trees.count, col = this.iCol.array, gl = this.iGlow.array, br = this.iBurn.array, now = S.now;
+    const tc = this.tmpC, dry = clamp((10 - S.params.moisture) / 8, 0, 1);
+    const one = (k) => {
+      const c = this.treeCell[k], st = S.state[c], v = 0.75 + 0.5 * this.treeVar[k];
+      let g = 0, b = 0;
+      tc.lerpColors(C.crown, C.crownDry, dry * this.treeVar[k]).multiplyScalar(v);
+      if (st !== 0) {
+        const F = FUELS[FOREST], age = now - S.tIgn[c];
+        if (st === 1 && age < F.flame) {
+          const a = age / F.flame;
+          tc.lerp(C.char, Math.min(1, 2 * a)); g = 0.65 * (1 - 0.6 * a); b = 0.6 * a;
+        } else if (st === 1) {
+          const a = (age - F.flame) / F.smoulder;
+          tc.copy(C.char); g = 0.3 * (1 - a) * (1 - a); b = 0.6 + 0.4 * Math.min(1, 3 * a);
+        } else { tc.copy(C.char); b = 1; }
+      }
+      col[3 * k] = tc.r; col[3 * k + 1] = tc.g; col[3 * k + 2] = tc.b; gl[k] = g; br[k] = b;
+    };
+    if (this.treeFull) { this.treeFull = false; for (let k = 0; k < n; k++) one(k); }
+    else {
+      for (const c of S.active) { const k = this.cellTree[c]; if (k >= 0 && k < n) one(k); }
+      for (const c of S.justBurnt) { const k = this.cellTree[c]; if (k >= 0 && k < n) one(k); }
+    }
+    this.iCol.needsUpdate = true; this.iGlow.needsUpdate = true; this.iBurn.needsUpdate = true;
+  },
+
+  // ---------- Flames, smoke, sparks and embers ----------
+  spawnParticles: function (dt) {
+    const B = WORLD.boost, U = SIM.params.windSpeed, w = windToward(), lean = Math.min(U, 60) / 60;
+    const fl = SIM.flaming, sm = SIM.smould, R = Math.random;
+    const cellPos = (c) => {
+      const x = cellX(c % N) + (R() - 0.5) * DX, z = cellX((c / N) | 0) + (R() - 0.5) * DX;
+      return [x, heightAt(x, z), z];
+    };
+    const zf = SIM.view.mode === 'table' ? 1 / Math.sqrt(SIM.view.zoom) : 1;   // smaller plumes when zoomed in
+    if (fl.length) {
+      // flames: keep roughly 2 particles alive per flaming square, within the pool
+      const fire = this.fire;
+      fire.acc += Math.min(fire.max, fl.length * 2) * dt / 0.55;
+      while (fire.acc >= 1) {
+        fire.acc--;
+        const c = fl[(R() * fl.length) | 0], fh = flameLen(c) * B, [x, y, z] = cellPos(c);
+        const life = 0.35 + R() * 0.4, up = fh / life * (0.7 + R() * 0.6);
+        const y0 = y + (SIM.fuel[c] === FOREST ? R() * 10 * B : 0);
+        fire.spawn(x, y0, z, w[0] * up * lean * 0.8, up, w[1] * up * lean * 0.8, life, fh * 0.75, fh * 0.3, R());
+      }
+      // sparks
+      const sp = this.sparks;
+      sp.acc += Math.min(350, fl.length * 0.4 * (0.4 + U / 40)) * dt;
+      while (sp.acc >= 1) {
+        sp.acc--;
+        const c = fl[(R() * fl.length) | 0], fh = flameLen(c) * B, [x, y, z] = cellPos(c);
+        const life = 1.2 + R() * 1.6, h = U * 3.5 * (0.5 + R());
+        sp.spawn(x, y + fh * 0.5, z, w[0] * h + (R() - 0.5) * 30, (50 + R() * 150) / life * Math.sqrt(B),
+                 w[1] * h + (R() - 0.5) * 30, life, 3.5 * B, 2 * B, R());
+      }
+    }
+    // smoke: from flaming squares (big plumes) and smouldering squares (wisps)
+    const smk = this.smoke, wf = fl.length * 0.25, ws = sm.length * 0.02;
+    smk.acc += (wf + ws) * dt;
+    smk.acc = Math.min(smk.acc, smk.max - smk.n);
+    while (smk.acc >= 1) {
+      smk.acc--;
+      const fromFlame = R() * (wf + ws) < wf;
+      const list = fromFlame ? fl : sm;
+      if (!list.length) break;
+      const c = list[(R() * list.length) | 0], forest = SIM.fuel[c] === FOREST, [x, y, z] = cellPos(c);
+      const plume = zf * (fromFlame ? (forest ? 1000 : 380) * Math.sqrt(flameLen(c) / FUELS[SIM.fuel[c]].flameH) : 160);
+      const life = 7 + R() * 4, drift = U * 5 * (0.5 + 0.5 * R());
+      smk.spawn(x, y + 5, z, w[0] * drift + (R() - 0.5) * 20, plume / life * (0.7 + 0.6 * R()),
+                w[1] * drift + (R() - 0.5) * 20, life, zf * (fromFlame ? 50 : 25), zf * (fromFlame ? 230 + 200 * R() : 90),
+                fromFlame && forest ? 1 : 0.3);
+    }
+    // burning houses: flames and dark smoke
+    for (const h of SIM.houses) {
+      if (h.state !== 1) continue;
+      const y = heightAt(h.x, h.z), big = UNI.uBig.value;
+      if (R() < dt * 14) {
+        const fh = 9 * B, life = 0.4 + R() * 0.4;
+        this.fire.spawn(h.x + (R() - 0.5) * 10 * big, y + 3 * big, h.z + (R() - 0.5) * 7 * big, w[0] * fh * lean, fh / life, w[1] * fh * lean, life, fh * 0.8, fh * 0.3, R());
+      }
+      if (R() < dt * 2.5) {
+        const life = 7 + R() * 3, drift = U * 5 * (0.5 + 0.5 * R());
+        this.smoke.spawn(h.x, y + 8, h.z, w[0] * drift, zf * 450 / life, w[1] * drift, life, zf * 30, zf * 170, 1);
+      }
+    }
+    // a burst of sparks wherever a new fire starts (including spot fires)
+    for (const f of SIM.flashes) {
+      if (this.seen.has(f)) continue;
+      this.seen.add(f);
+      const [x, y, z] = cellPos(f.c);
+      for (let k = 0; k < 30; k++) {
+        const a = R() * 6.28, sp = 20 + R() * 40;
+        this.sparks.spawn(x, y + 5, z, Math.cos(a) * sp, (40 + R() * 80) * Math.sqrt(B), Math.sin(a) * sp, 0.8 + R(), 5 * B, 2 * B, R());
+      }
+    }
+  },
+  updateBrands: function () {
+    const b = this.brands, B = WORLD.boost;
+    b.n = 0;
+    for (const e of SIM.embers) {
+      const s = Math.min(1, e.age / e.dur), x = e.x0 + (e.x1 - e.x0) * s, z = e.z0 + (e.z1 - e.z0) * s;
+      const ground = e.h0 + (heightAt(e.x1, e.z1) - e.h0) * s;
+      b.spawn(x, ground + (150 + 0.4 * e.dist) * 4 * s * (1 - s) * Math.sqrt(B) + 10, z, 0, 0, 0, 1e9, 10 * B, 10 * B, 0);
+    }
+    b.update(0);
+  },
+  updateStreaks: function (dt) {
+    const on = SIM.params.streaks && SIM.params.windSpeed >= 1 && SIM.view.mode === 'table' && SIM.view.zoom < 4;
+    this.streaks.visible = on;
+    if (!on) return;
+    const s = this.st, w = windToward(), U = SIM.params.windSpeed, q = L / 2560, sp = U * 5 * q, len = Math.max(40, U * 5) * q;
+    const pos = this.streaks.geometry.attributes.position.array, col = this.streaks.geometry.attributes.color.array;
+    for (let k = 0; k < this.nStreak; k++) {
+      s.age[k] += dt; s.x[k] += w[0] * sp * dt; s.z[k] += w[1] * sp * dt;
+      if (s.age[k] > s.life[k] || Math.abs(s.x[k]) > HALF || Math.abs(s.z[k]) > HALF) this.respawnStreak(k, false);
+      const x = s.x[k], z = s.z[k], tx = x - w[0] * len, tz = z - w[1] * len;
+      const a = Math.min(1, s.age[k] / 0.6, (s.life[k] - s.age[k]) / 0.6) * 0.38 * (1 - 0.6 * NIGHT);
+      pos.set([x, heightAt(x, z) + s.y[k], z, tx, heightAt(tx, tz) + s.y[k], tz], 6 * k);
+      col.set([a, a, a * 1.1, 0, 0, 0], 6 * k);
+    }
+    this.streaks.geometry.attributes.position.needsUpdate = true;
+    this.streaks.geometry.attributes.color.needsUpdate = true;
+  },
+  updateWindArrow: function () {
+    const U = SIM.params.windSpeed, w = windToward(), table = SIM.view.mode === 'table', q = L / 2560;
+    const show = table && U >= 1;
+    this.windArrow.visible = show;
+    this.windLabel.visible = table;
+    this.compass.visible = table;
+    const len = (250 + 11 * U) * q;
+    this.windArrow.scale.set(len, 1, 260 * q);
+    this.windArrow.rotation.y = Math.atan2(-w[1], w[0]);
+    this.windArrow.position.set(-w[0] * (HALF + 180 * q + len), 300 * q, -w[1] * (HALF + 180 * q + len));
+    this.windLabel.position.set(-w[0] * (HALF + 180 * q + len / 2), 470 * q, -w[1] * (HALF + 180 * q + len / 2));
+    this.windLabel.scale.set(1500 * q, 1500 * q * 112 / 1024, 1);
+    this.windLabel.setText(U < 1 ? 'Calm' : `Wind ${Math.round(U)} km/h from ${compassName(SIM.params.windDir)}`);
+    this.compass.children.forEach((sp, k) => {
+      const d = this.compassDirs[k];
+      sp.position.set(d[1] * (HALF + 110 * q), 60 * q, d[2] * (HALF + 110 * q));
+      sp.scale.set(1400 * q, 1400 * q * 112 / 1024, 1);
+    });
+  },
+
+  tick: function (t, dtMs) {
+    const dt = Math.min((dtMs || 16) / 1000, 0.1), v = SIM.view, sc = this.el.sceneEl, table = v.mode === 'table';
+    WORLD.boost = table ? 3.5 : 1;
+    this.applyView();
+    // rebuild what depends on the shape of the land or on what is built on it (not more often than needed)
+    if (SIM.terrainVer !== this.tv && t - this.terrT > 60) {
+      this.tv = SIM.terrainVer; this.terrT = t; this.updateTerrain(); this.treeDirty = true; this.lv = -1; this.hv = -1;
+    }
+    if (SIM.fuelVer !== this.fv) { this.fv = SIM.fuelVer; this.treeDirty = true; }
+    if (this.treeDirty && t - this.treeT > 250) {
+      this.treeDirty = false; this.treeT = t; this.layoutTrees();
+      if (SIM.linesVer !== this.lv) { this.lv = SIM.linesVer; this.buildLines(); }
+      if (SIM.housesVer !== this.hv) { this.hv = SIM.housesVer; this.layoutHouses(); }
+    }
+    if (SIM.linesVer !== this.lv && t - (this.lineT || 0) > 120) { this.lv = SIM.linesVer; this.lineT = t; this.buildLines(); }
+    if (SIM.housesVer !== this.hv) { this.hv = SIM.housesVer; this.layoutHouses(); }
+    if (t - this.cellT > 100 || this.fullDirty) {
+      this.cellT = t;
+      this.updateCells(t); this.updateTrees(); this.updateHouses();
+      SIM.justBurnt.length = 0;
+    }
+    this.spawnParticles(dt);
+    this.smoke.update(dt); this.fire.update(dt); this.sparks.update(dt);
+    this.updateBrands();
+    this.updateStreaks(dt);
+    this.updateWindArrow();
+    this.updateOverlays(t);
+    // particle sizes need the world scale and the viewport size
+    const r = sc.renderer;
+    const bl = r.xr.isPresenting && r.xr.getBaseLayer ? r.xr.getBaseLayer() : null;
+    if (bl) HALFH.value = (bl.framebufferHeight || bl.textureHeight || 1700) / 2;
+    else { r.getDrawingBufferSize(this.v2); HALFH.value = this.v2.y / 2; }
+    const s = this.el.object3D.scale.x;
+    for (const p of [this.smoke, this.fire, this.sparks, this.brands]) p.mat.uniforms.uScale.value = s;
+    // lighting, fire map and night
+    NIGHT += ((SIM.params.night ? 1 : 0) - NIGHT) * Math.min(1, dt * 3);
+    UNI.uLight.value = 0.85 - 0.79 * NIGHT; UNI.uAmb.value = 0.38 - 0.32 * NIGHT;
+    UNI.uTime.value = (t / 1000) % 1000;
+    UNI.uNow.value = Math.min(SIM.now, 1300); UNI.uT0.value = SIM.t0; UNI.uShowTime.value = SIM.params.timeMap ? 1 : 0;
+    UNI.uTopo.value = table ? 0.2 : 0.05;
+    UNI.uSpeck.value = table ? 0 : 1;
+    UNI.uGridOff.value = HALF / DX + 0.5;
+    UNI.uGrid.value = !table ? 0 : Math.max(SIM.params.grid ? 0.4 : 0, 0.7 * clamp((v.zoom - 6) / 5, 0, 1));
+    // zoomed right in, show the squares crisply; otherwise blend them smoothly
+    const crisp = table && v.zoom > 6;
+    if (crisp !== this.crisp) {
+      this.crisp = crisp;
+      this.texA.magFilter = crisp ? THREE.NearestFilter : THREE.LinearFilter; this.texA.needsUpdate = true;
+    }
+    // houses, trails and roads are drawn larger than life on the tabletop, shrinking back as you zoom in
+    const big = table ? clamp(2.2 - 0.12 * (v.zoom - 1), 1, 2.2) : 1;
+    UNI.uBig.value = big;
+    this.rib.uWiden.value = table ? clamp(1.9 - 0.1 * (v.zoom - 1), 1, 1.9) : 1;
+    this.rib.uLift.value = table ? Math.max(0.6, 2.5 / v.zoom) : 0.3;
+    this.rib.uBright.value = UNI.uAmb.value + 0.75 * UNI.uLight.value;
+    this.skirtMat.color.setScalar(1 - 0.8 * NIGHT);
+  }
+});
+
+// ---------- Sky: a gradient dome, darker at night and tinted by smoke ----------
+AFRAME.registerComponent('sky-dome', {
+  init: function () {
+    this.u = { uHor: { value: new THREE.Color() }, uZen: { value: new THREE.Color() }, uGnd: { value: new THREE.Color() } };
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.u, side: THREE.BackSide, depthWrite: false,
+      vertexShader: 'varying vec3 vD; void main(){ vD = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+      fragmentShader: `uniform vec3 uHor; uniform vec3 uZen; uniform vec3 uGnd; varying vec3 vD;
+        void main(){ float y = vD.y; vec3 c = y > 0.0 ? mix(uHor, uZen, pow(y, 0.55)) : mix(uHor, uGnd, min(1.0, -y * 6.0));
+        gl_FragColor = vec4(c, 1.0);
+        #include <colorspace_fragment>
+        }`
+    });
+    this.dome = new THREE.Mesh(new THREE.SphereGeometry(6000, 32, 16), mat);
+    this.dome.renderOrder = -10; this.dome.frustumCulled = false;
+    this.el.object3D.add(this.dome);
+    this.c = { dHor: lin('#c9d6e2'), dZen: lin('#4f7fb6'), nHor: lin('#1b1726'), nZen: lin('#03050b'),
+               smoke: lin('#b98a5a'), glow: lin('#7a2a0c'), dGnd: lin('#2f3a2a'), nGnd: lin('#050605') };
+  },
+  tick: function () {
+    const n = NIGHT, w = WORLD.comp, f = Math.min(1, SIM.flaming.length / 4000), c = this.c, u = this.u;
+    u.uHor.value.lerpColors(c.dHor, c.nHor, n).lerp(n > 0.5 ? c.glow : c.smoke, f * 0.55);
+    u.uZen.value.lerpColors(c.dZen, c.nZen, n).lerp(c.smoke, f * 0.25 * (1 - n));
+    u.uGnd.value.lerpColors(c.dGnd, c.nGnd, n);
+  }
+});
+
+// ---------- Floor under your feet in tabletop view ----------
+AFRAME.registerComponent('floor-disc', {
+  init: function () {
+    const g = new THREE.Group();
+    this.mat = new THREE.MeshBasicMaterial({ color: '#1d2328' });
+    const floor = new THREE.Mesh(new THREE.CircleGeometry(9, 64).rotateX(-Math.PI / 2), this.mat);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.98, 1.02, 64).rotateX(-Math.PI / 2),
+                                new THREE.MeshBasicMaterial({ color: '#2f7fb8' }));
+    ring.position.y = 0.003;
+    g.add(floor, ring);
+    this.el.setObject3D('mesh', g);
+  },
+  tick: function () {
+    this.el.object3D.visible = SIM.view.mode === 'table';
+    this.mat.color.setRGB(0.012 + 0.0 * NIGHT, 0.016, 0.02).multiplyScalar(1 - 0.6 * NIGHT);
+  }
+});
+
+// ---------- Tools: what the trigger does when you point at the land ----------
+const TOOLS = {
+  ignite: { label: 'Start fire', color: '#ff8a3d', r: 12,
+            hint: 'Point at the land and pull the trigger to start a fire. Hold and sweep to light a line of fire.' },
+  trail:  { label: 'Fire trail', color: '#e6cfa3', r: 8,
+            hint: 'Hold the trigger and draw a dirt fire trail (5 m wide). It stops slow, low flames, but a head fire can jump it.' },
+  road:   { label: 'Road', color: '#c9ced6', r: 12,
+            hint: 'Hold the trigger and draw a sealed road (14 m wide). Flames need to be longer than that to cross; embers can still jump it.' },
+  house:  { label: 'House', color: '#ffe9c9', r: 14,
+            hint: 'Pull the trigger to place a house with a small cleared yard. Hold and sweep to place a row.' },
+  clear:  { label: 'Clear ground', color: '#f0dfbf', r: 30,
+            hint: 'Hold the trigger and sweep to clear all fuel from the ground, for example around houses.' },
+  forest: { label: 'Plant forest', color: '#7ee0a0', r: 60, hint: 'Hold the trigger and sweep to plant forest on unburnt ground.' },
+  grass:  { label: 'Sow grass', color: '#e3c878', r: 60, hint: 'Hold the trigger and sweep to turn unburnt ground into grassland.' },
+  raise:  { label: 'Raise ground', color: '#ffd166', r: 200, hint: 'Hold the trigger and sweep to build up hills.' },
+  lower:  { label: 'Lower ground', color: '#7cc4ff', r: 200, hint: 'Hold the trigger and sweep to dig valleys.' },
+  stand:  { label: 'Stand here', color: '#ffffff', r: 15,
+            hint: 'Point at the land and pull the trigger to stand there, at full size. The View tab has a button to come back.' }
+};
+const _cdir = new THREE.Vector3();
+function camYaw() {
+  const sc = document.querySelector('a-scene');
+  if (!sc || !sc.camera) return 0;
+  sc.camera.getWorldDirection(_cdir);
+  return Math.atan2(-_cdir.x, -_cdir.z);
+}
+
+AFRAME.registerComponent('terrain-tools', {
+  init: function () {
+    this.src = [{ kind: 'mouse', held: false, hit: null, last: -1 },
+                { kind: 'hand', sel: '#handL', held: false, hit: null, last: -1, axes: [0, 0] },
+                { kind: 'hand', sel: '#handR', held: false, hit: null, last: -1, axes: [0, 0], snapped: false }];
+    this.keys = {};
+    window.addEventListener('keydown', (e) => { this.keys[e.key.toLowerCase()] = true; });
+    window.addEventListener('keyup', (e) => { this.keys[e.key.toLowerCase()] = false; });
+    window.addEventListener('mouseup', (e) => {
+      if (!(e instanceof MouseEvent)) return;   // A-Frame also emits its own (non-mouse) 'mouseup' events
+      // with a mouse, "Start fire", "House" and "Stand here" act on a click, so dragging to look around does nothing
+      const m = this.src[0];
+      if (m.down && Math.hypot(e.clientX - m.down[0], e.clientY - m.down[1]) < 6 && m.hit) {
+        if (SIM.tool === 'ignite') startFire(m.hit.x, m.hit.z);
+        if (SIM.tool === 'house') addHouse(m.hit.x, m.hit.z, 0);
+        if (SIM.tool === 'stand') enterGround(m.hit.x, m.hit.z);
+      }
+      m.down = null;
+      this.release(m);
+    });
+  },
+  attach: function () {
+    const sc = this.el;
+    for (const s of this.src) {
+      if (!s.sel || s.el) continue;
+      s.el = document.querySelector(s.sel);
+      if (!s.el) continue;
+      s.el.addEventListener('triggerdown', () => { if (!this.overUI(s)) this.press(s); });
+      s.el.addEventListener('triggerup', () => this.release(s));
+      s.el.addEventListener('thumbstickmoved', (e) => { s.axes = [e.detail.x, e.detail.y]; });
+    }
+    if (!this.canvasOn && sc.canvas) {
+      this.canvasOn = true;
+      sc.canvas.addEventListener('mousedown', (e) => {
+        if (e.button !== 0 || sc.is('vr-mode') || this.overUI(this.src[0])) return;
+        this.src[0].down = [e.clientX, e.clientY];
+        this.press(this.src[0]);
+      });
+      sc.canvas.addEventListener('wheel', (e) => {
+        if (SIM.view.mode === 'table') SIM.view.zoom = clamp(SIM.view.zoom * Math.exp(-e.deltaY * 0.001), 0.5, ZOOM_MAX);
+      }, { passive: true });
+    }
+  },
+  ray: function (s) {
+    const rc = s.kind === 'mouse' ? this.el.components.raycaster : s.el && s.el.components.raycaster;
+    return rc && rc.raycaster ? rc.raycaster.ray : null;
+  },
+  overUI: function (s) {
+    const rc = s.kind === 'mouse' ? this.el.components.raycaster : s.el && s.el.components.raycaster;
+    return !!(rc && rc.intersectedEls && rc.intersectedEls.length);
+  },
+  press: function (s) {
+    const hit = s.hit, tool = SIM.tool;
+    s.last = -1; s.line = null; s.lastHouse = null;
+    if (s.kind === 'mouse') {
+      if (tool === 'ignite' || tool === 'stand' || tool === 'house' || !hit) return;   // handled on mouse up
+      const cam = document.querySelector('[camera]');
+      if (cam) cam.setAttribute('look-controls', 'enabled', false);
+    }
+    s.held = true;
+    if (!hit) return;
+    if (tool === 'stand') { enterGround(hit.x, hit.z); s.held = false; }
+  },
+  release: function (s) {
+    if (!s.held) return;
+    s.held = false; s.line = null;
+    if (s.kind === 'mouse') {
+      const cam = document.querySelector('[camera]');
+      if (cam) cam.setAttribute('look-controls', 'enabled', true);
+    }
+  },
+  apply: function (s, hit, dt) {
+    const tool = SIM.tool;
+    switch (tool) {
+      case 'ignite': {
+        const c = cellIdx(hit.x, hit.z);
+        if (c !== s.last) { startFire(hit.x, hit.z); s.last = c; }
+        break;
+      }
+      case 'trail': case 'road': {
+        if (!s.line || s.line.type !== tool) s.line = addLine(tool, [[hit.x, hit.z]]);
+        else {
+          const p = s.line.pts[s.line.pts.length - 1];
+          if (Math.hypot(hit.x - p[0], hit.z - p[1]) > 14) extendLine(s.line, hit.x, hit.z);
+        }
+        break;
+      }
+      case 'house': {
+        const p = s.lastHouse;
+        if (!p || Math.hypot(hit.x - p[0], hit.z - p[1]) > 44) {
+          const rot = p ? Math.atan2(-(hit.z - p[1]), hit.x - p[0]) : 0;
+          if (addHouse(hit.x, hit.z, rot) || !p) s.lastHouse = [hit.x, hit.z];
+        }
+        break;
+      }
+      case 'clear': paintFuel(hit.x, hit.z, TOOLS.clear.r, NONE); break;
+      case 'forest': paintFuel(hit.x, hit.z, TOOLS.forest.r, FOREST); break;
+      case 'grass': paintFuel(hit.x, hit.z, TOOLS.grass.r, GRASS); break;
+      case 'raise': sculpt(hit.x, hit.z, TOOLS.raise.r, 110 * dt); break;
+      case 'lower': sculpt(hit.x, hit.z, TOOLS.lower.r, -110 * dt); break;
+    }
+  },
+  tick: function (t, dtMs) {
+    const comp = WORLD.comp; if (!comp) return;
+    this.attach();
+    const dt = Math.min((dtMs || 16) / 1000, 0.1), vr = this.el.is('vr-mode'), v = SIM.view, tool = TOOLS[SIM.tool];
+    const scale = WORLD.obj.scale.x;
+    this.src.forEach((s, k) => {
+      const active = s.kind === 'mouse' ? !vr : vr;
+      let hit = null;
+      if (active) { const ray = this.ray(s); if (ray && !this.overUI(s)) hit = rayHitTerrain(ray); }
+      s.hit = hit;
+      comp.setRing(k, hit, Math.max(tool.r, 0.012 / scale), tool.color);
+      if (s.held && hit) this.apply(s, hit, dt);
+    });
+    // thumbsticks: read straight from the XR gamepads (more reliable than waiting for events)
+    if (vr) this.pollGamepads();
+    const Ls = this.src[1].axes, Rs = this.src[2].axes;
+    if (v.mode === 'table') {
+      if (Math.abs(Rs[0]) > 0.15) v.yaw -= Rs[0] * dt * 1.4;
+      if (Math.abs(Rs[1]) > 0.15) v.zoom = clamp(v.zoom * Math.exp(-Rs[1] * dt * 1.3), 0.5, ZOOM_MAX);
+      if (Math.hypot(Ls[0], Ls[1]) > 0.15) this.pan(-Ls[0], -Ls[1], dt);
+    } else {
+      if (Math.abs(Rs[0]) > 0.7 && !this.src[2].snapped) { v.gyaw += Math.sign(Rs[0]) * Math.PI / 6; this.src[2].snapped = true; }
+      if (Math.abs(Rs[0]) < 0.3) this.src[2].snapped = false;
+    }
+    // keyboard on a computer
+    const K = this.keys;
+    if (v.mode === 'table') {
+      if (K.q) v.yaw += dt * 1.2; if (K.e) v.yaw -= dt * 1.2;
+      if (K.r) v.zoom = clamp(v.zoom * Math.exp(dt), 0.5, ZOOM_MAX); if (K.f) v.zoom = clamp(v.zoom * Math.exp(-dt), 0.5, ZOOM_MAX);
+      const px = (K.arrowright ? -1 : 0) + (K.arrowleft ? 1 : 0), pz = (K.arrowup ? 1 : 0) + (K.arrowdown ? -1 : 0);
+      if (px || pz) this.pan(px, pz, dt);
+    } else {
+      if (K.q) v.gyaw += dt * 1.2; if (K.e) v.gyaw -= dt * 1.2;
+    }
+  },
+  pollGamepads: function () {
+    const ses = this.el.renderer && this.el.renderer.xr.getSession && this.el.renderer.xr.getSession();
+    if (!ses) return;
+    for (const inp of ses.inputSources) {
+      const gp = inp.gamepad, k = inp.handedness === 'left' ? 1 : inp.handedness === 'right' ? 2 : 0;
+      if (!gp || !k) continue;
+      const ax = gp.axes, s = this.src[k];
+      s.axes = ax.length >= 4 ? [ax[2], ax[3]] : [ax[0] || 0, ax[1] || 0];
+      const pressed = !!(gp.buttons[3] && gp.buttons[3].pressed);     // clicking a thumbstick resets the view
+      if (pressed && !s.stickDown) {
+        const v = SIM.view;
+        if (v.mode === 'table') { v.yaw = 0; v.zoom = 1; v.panX = 0; v.panZ = 0; }
+      }
+      s.stickDown = pressed;
+    }
+  },
+  // slide the table: (dx, dz) in the viewer's own frame, +dz towards the viewer
+  pan: function (dx, dz, dt) {
+    const v = SIM.view, cy = camYaw(), c = Math.cos(cy), s = Math.sin(cy);
+    v.panX = clamp(v.panX + (dx * c + dz * s) * dt * 1.2, -5, 5);
+    v.panZ = clamp(v.panZ + (-dx * s + dz * c) * dt * 1.2, -5, 5);
+  }
+});
+
+// ---------- Runs the model, and the delayed ignition in explainer steps ----------
+AFRAME.registerComponent('sim-runner', {
+  init: function () {
+    this.el.addEventListener('loaded', () => {
+      const lc = document.querySelector('[camera]').components['look-controls'];
+      if (lc && lc.pitchObject) lc.pitchObject.rotation.x = -0.5;
+    });
+  },
+  tick: function (t, dt) {
+    stepModel(Math.min((dt || 16) / 1000, 0.1));
+    const pd = SIM.pending;
+    if (pd && performance.now() > pd.at) {
+      SIM.pending = null;
+      for (const [x, z] of pd.pts || []) startFire(x, z);
+      if (pd.wc) SIM.windChange = Object.assign({}, pd.wc);
+    }
+  }
+});
+
+// ---------- Draggable slider (works with Quest controllers and a mouse) ----------
+AFRAME.registerComponent('ui-slider', {
+  schema: { key: { type: 'string' }, min: { type: 'number' }, max: { type: 'number' },
+            step: { type: 'number', default: 1 }, decimals: { type: 'int', default: 0 },
+            label: { type: 'string' }, unit: { type: 'string', default: '' },
+            width: { type: 'number', default: 0.56 }, dynamic: { type: 'boolean', default: false } },
+  init: function () {
+    const d = this.data, w = d.width, o = new THREE.Group();
+    const basic = (col, opts) => new THREE.MeshBasicMaterial(Object.assign({ color: col, transparent: true }, opts || {}));
+    this.label = makeCanvasPlane(w, Math.round(640 * w / 0.56), 52);
+    this.lw = this.label.canvas.width;
+    this.label.mesh.position.set(0, 0.028, 0.001); o.add(this.label.mesh);
+    this.trackMat = basic('#26364d');
+    const track = new THREE.Mesh(new THREE.PlaneGeometry(w, 0.012), this.trackMat);
+    track.position.set(0, -0.018, 0.001); o.add(track);
+    const fg = new THREE.PlaneGeometry(w, 0.012); fg.translate(w / 2, 0, 0);
+    this.fillMat = basic('#e07a3c');
+    this.fill = new THREE.Mesh(fg, this.fillMat); this.fill.position.set(-w / 2, -0.018, 0.0015); o.add(this.fill);
+    this.knobMat = basic('#eef3f8');
+    this.knob = new THREE.Mesh(new THREE.CircleGeometry(0.02, 32), this.knobMat);
+    this.knob.position.set(0, -0.018, 0.002); o.add(this.knob);
+    const hit = new THREE.Mesh(new THREE.PlaneGeometry(w + 0.06, 0.1), basic('#ffffff', { opacity: 0, depthWrite: false }));
+    hit.position.set(0, 0.005, 0.0005); o.add(hit);
+    this.el.setObject3D('ui', o);
+    this.hover = false; this.dragging = false; this.drawn = '';
+    this.el.addEventListener('mouseenter', () => { this.hover = true; });
+    this.el.addEventListener('mouseleave', () => { this.hover = false; });
+    this.el.addEventListener('mousedown', (e) => {
+      this.cursorEl = e.detail.cursorEl; this.dragging = true;
+      this.setFromHit(e.detail.intersection);
+      holdLook(this.cursorEl, () => { this.dragging = false; });
+    });
+  },
+  setFromHit: function (hit) {
+    if (!hit) return;
+    const d = this.data, lp = this.el.object3D.worldToLocal(hit.point.clone());
+    const frac = clamp((lp.x + d.width / 2) / d.width, 0, 1);
+    let v = d.min + frac * (d.max - d.min);
+    v = Math.round(v / d.step) * d.step;
+    SIM.params[d.key] = clamp(v, d.min, d.max);
+    if (d.key === 'windDir' || d.key === 'windSpeed') SIM.windChange = null;   // you have taken over the wind
+  },
+  tick: function () {
+    const d = this.data;
+    let shown = panelActive(this.el);
+    if (d.dynamic) {                      // explainer slider: takes its settings from the current step
+      const cfg = SIM.mode === 'explain' ? STEPS[SIM.step].slider : null;
+      if (cfg) Object.assign(d, cfg); else shown = false;
+      this.el.object3D.visible = !!cfg;
+    }
+    setClickable(this.el, shown);
+    if (!shown) { this.dragging = false; return; }
+    if (this.dragging && this.cursorEl && this.cursorEl.components.raycaster) {
+      this.setFromHit(this.cursorEl.components.raycaster.getIntersection(this.el));
+    }
+    const v = SIM.params[d.key], frac = clamp((v - d.min) / (d.max - d.min), 0, 1);
+    this.knob.position.x = -d.width / 2 + frac * d.width;
+    this.fill.scale.x = Math.max(frac, 0.0001);
+    this.knobMat.color.set(this.hover || this.dragging ? '#ffd166' : '#eef3f8');
+    this.knob.scale.setScalar(this.hover || this.dragging ? 1.25 : 1);
+    let valTxt = `${v.toFixed(d.decimals)} ${d.unit}`;
+    if (d.key === 'windDir') valTxt = `${compassName(v)}  (${Math.round(v)}°)`;
+    if (d.key === 'moisture' && v >= 25) valTxt = 'too wet to burn';
+    const txt = `${d.label}|${valTxt}`;
+    if (txt !== this.drawn) {
+      this.drawn = txt;
+      const c = this.label.ctx, W = this.lw; c.clearRect(0, 0, W, 52);
+      c.textBaseline = 'middle'; c.fillStyle = COL.text;
+      c.font = `30px ${FONT}`; c.textAlign = 'left'; c.fillText(d.label, 2, 28);
+      c.font = `700 30px ${FONT}`; c.textAlign = 'right'; c.fillText(valTxt, W - 2, 28);
+      this.label.tex.needsUpdate = true;
+    }
+  }
+});
+
+// ---------- Showing and hiding panels and tabs ----------
+// An element can be clicked only while everything it sits inside is showing (hidden panels must not catch the pointer)
+function isShown(o) { for (; o; o = o.parent) if (!o.visible) return false; return true; }
+function panelActive(el) { return isShown(el.object3D.parent); }
+function setClickable(el, on) {
+  if (el._clickable === on) return;
+  el._clickable = on;
+  if (on) el.classList.add('clickable'); else el.classList.remove('clickable');
+}
+AFRAME.registerComponent('show-if', {
+  schema: { mode: { type: 'string', default: '' }, tab: { type: 'string', default: '' }, flag: { type: 'string', default: '' } },
+  tick: function () {
+    const d = this.data;
+    this.el.object3D.visible = (!d.mode || SIM.mode === d.mode) && (!d.tab || SIM.tab === d.tab) && (!d.flag || !!SIM[d.flag]);
+  }
+});
+// While dragging with the mouse, stop the camera from rotating; call onUp when released
+function holdLook(cursorEl, onUp) {
+  const cam = document.querySelector('[camera]');
+  const mouse = cursorEl === cursorEl.sceneEl || cursorEl.tagName === 'A-SCENE';
+  if (mouse && cam) cam.setAttribute('look-controls', 'enabled', false);
+  const up = () => {
+    onUp();
+    if (mouse && cam) cam.setAttribute('look-controls', 'enabled', true);
+    cursorEl.removeEventListener('mouseup', up);
+  };
+  cursorEl.addEventListener('mouseup', up);
+}
+
+// ---------- Grab and move panels by their handle bar ----------
+function copyPose(fromSel, toSel) {
+  const a = document.querySelector(fromSel).object3D, b = document.querySelector(toSel).object3D;
+  b.position.copy(a.position); b.rotation.order = a.rotation.order; b.rotation.x = a.rotation.x; b.rotation.y = a.rotation.y;
+}
+AFRAME.registerComponent('grab-move', {
+  schema: { target: { type: 'selector' }, label: { type: 'string', default: '' }, width: { type: 'number', default: 0.6 },
+            tilt: { type: 'boolean', default: true } },   // tilt: panels turn and tilt to face you; false for objects such as the planet or tank
+  init: function () {
+    this.c = makeCanvasPlane(this.data.width, 768, 80);
+    const grp = new THREE.Group(); grp.add(this.c.mesh);
+    this.el.setObject3D('ui', grp);
+    this.hover = false; this.dragging = false; this.drawn = '';
+    this.offset = new THREE.Vector3(); this.tmp = new THREE.Vector3(); this.cam = new THREE.Vector3();
+    if (this.data.tilt) this.data.target.object3D.rotation.order = 'YXZ';   // turn first, then tilt
+    this.el.addEventListener('mouseenter', () => { this.hover = true; });
+    this.el.addEventListener('mouseleave', () => { this.hover = false; });
+    this.el.addEventListener('mousedown', (e) => {
+      const hit = e.detail.intersection; if (!hit || !panelActive(this.el)) return;
+      this.cursorEl = e.detail.cursorEl; this.dragging = true;
+      this.dist = hit.distance;
+      const tg = this.data.target.object3D;
+      tg.updateMatrixWorld(true);
+      this.offset.copy(tg.worldToLocal(hit.point.clone()));
+      holdLook(this.cursorEl, () => { this.dragging = false; });
+    });
+  },
+  tick: function () {
+    setClickable(this.el, panelActive(this.el));
+    if (this.dragging && this.cursorEl && this.cursorEl.components.raycaster) {
+      const ray = this.cursorEl.components.raycaster.raycaster.ray;
+      const tg = this.data.target.object3D, parent = tg.parent;
+      const target = parent.worldToLocal(this.tmp.copy(ray.direction).multiplyScalar(this.dist).add(ray.origin));
+      this.el.sceneEl.camera.getWorldPosition(this.cam); parent.worldToLocal(this.cam);
+      // keep facing the viewer: turn towards you, and (for panels) tilt so the face points at your eyes
+      const dx = this.cam.x - target.x, dz = this.cam.z - target.z;
+      if (this.data.tilt) tg.rotation.set(-clamp(Math.atan2(this.cam.y - target.y, Math.hypot(dx, dz)), -1.3, 1.3), Math.atan2(dx, dz), 0);
+      else tg.rotation.y = Math.atan2(dx, dz);
+      tg.position.copy(target);
+      tg.updateMatrix();
+      tg.position.sub(this.offset.clone().applyQuaternion(tg.quaternion));
+    }
+    const key = this.hover + '' + this.dragging;
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx, on = this.hover || this.dragging;
+    c.clearRect(0, 0, 768, 80);
+    c.fillStyle = on ? '#3a86b8' : '#22324a'; roundRect(c, 4, 4, 760, 72, 36); c.fill();
+    c.fillStyle = COL.text; c.font = `600 32px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+    c.fillText(this.dragging ? 'Moving… release to place' : '✥  ' + this.data.label, 384, 42);
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- A line of text on a panel (headings and notes) ----------
+AFRAME.registerComponent('ui-label', {
+  schema: { text: { type: 'string' }, width: { type: 'number', default: 0.6 }, color: { type: 'string', default: '#8fa3bf' },
+            size: { type: 'int', default: 20 }, align: { type: 'string', default: 'left' } },
+  init: function () {
+    const d = this.data, W = Math.round(1000 * d.width);
+    const c = makeCanvasPlane(d.width, W, 44);
+    c.ctx.font = `600 ${d.size}px ${FONT}`; c.ctx.fillStyle = d.color; c.ctx.textBaseline = 'middle'; c.ctx.textAlign = d.align;
+    c.ctx.fillText(d.text, d.align === 'left' ? 2 : d.align === 'center' ? W / 2 : W - 2, 23);
+    c.tex.needsUpdate = true;
+    this.el.object3D.add(c.mesh);
+  }
+});
+
+// ---------- Buttons ----------
+const onOff = (b) => (b ? 'ON' : 'OFF');
+const TOGGLE_NAMES = { slope: 'Slope effect', spotting: 'Embers', timeMap: 'Fire map' };
+const TABS = { fire: 'Fire', weather: 'Weather', land: 'Landscape', view: 'View' };
+const nameOf = (list, key) => list.find((x) => x[0] === key)[1];
+const nextOf = (list, key) => list[(list.findIndex((x) => x[0] === key) + 1) % list.length][0];
+AFRAME.registerComponent('ui-button', {
+  schema: { action: { type: 'string' }, width: { type: 'number', default: 0.27 } },
+  init: function () {
+    this.W = Math.round(512 * this.data.width / 0.27);
+    this.c = makeCanvasPlane(this.data.width, this.W, 124);
+    const grp = new THREE.Group(); grp.add(this.c.mesh);
+    this.el.setObject3D('ui', grp);
+    this.hover = false; this.drawn = '';
+    this.el.addEventListener('mouseenter', () => { this.hover = true; });
+    this.el.addEventListener('mouseleave', () => { this.hover = false; });
+    this.el.addEventListener('click', () => this.act());
+  },
+  xtool: function () {
+    const st = STEPS[SIM.step], k = +this.data.action.slice(5);
+    return SIM.mode === 'explain' && st.tools ? st.tools[k] : null;
+  },
+  act: function () {
+    const p = SIM.params, a = this.data.action;
+    if (a.startsWith('tool:')) { SIM.tool = a.slice(5); return; }
+    if (a.startsWith('tab:')) { SIM.tab = a.slice(4); return; }
+    if (a.startsWith('scn:')) { applyScenario(+a.slice(4)); return; }
+    if (a.startsWith('xtool')) { const tl = this.xtool(); if (tl) SIM.tool = tl; return; }
+    switch (a) {
+      case 'terrain': buildLandscape(nextOf(TERRAINS, SIM.terrain), SIM.fuelMap, SIM.built); break;
+      case 'fuel': buildLandscape(SIM.terrain, nextOf(FUELMAPS, SIM.fuelMap), SIM.built); break;
+      case 'built': buildLandscape(SIM.terrain, SIM.fuelMap, nextOf(BUILTS, SIM.built)); break;
+      case 'mapsize': setMapSize(N === 384 ? 512 : 384); break;
+      case 'slope': p.slope = !p.slope; break;
+      case 'spotting': p.spotting = !p.spotting; break;
+      case 'windchange': SIM.windChange = { at: SIM.started ? SIM.now - SIM.t0 : 0, dir: (p.windDir + 270) % 360 }; break;
+      case 'timemap': p.timeMap = !p.timeMap; break;
+      case 'arrows': p.arrows = !p.arrows; break;
+      case 'grid': p.grid = !p.grid; break;
+      case 'night': p.night = !p.night; break;
+      case 'streaks': p.streaks = !p.streaks; break;
+      case 'diag': SIM.showDiag = !SIM.showDiag; break;
+      case 'pause': p.paused = !p.paused; break;
+      case 'resetfire': resetFire(); break;
+      case 'view':
+        if (SIM.view.mode === 'table') { const [x, z] = lookoutPoint(); enterGround(x, z); }
+        else SIM.view.mode = 'table';
+        break;
+      case 'explain': copyPose('#panel', '#explainer'); enterExplainer(); break;
+      case 'prev': applyStep(SIM.step - 1); break;
+      case 'next':
+        if (SIM.step < STEPS.length - 1) applyStep(SIM.step + 1);
+        else { copyPose('#explainer', '#panel'); exitExplainer(); }
+        break;
+      case 'replay': replayStep(); break;
+      case 'eq': SIM.showEq = !SIM.showEq; break;
+      case 'exit': copyPose('#explainer', '#panel'); exitExplainer(); break;
+      case 'xtoggle': { const k = STEPS[SIM.step].toggle; if (k) p[k] = !p[k]; break; }
+    }
+  },
+  state: function () {
+    const p = SIM.params, a = this.data.action;
+    if (a.startsWith('tool:')) { const t = a.slice(5); return [TOOLS[t].label, SIM.tool === t]; }
+    if (a.startsWith('tab:')) { const t = a.slice(4); return [TABS[t], SIM.tab === t]; }
+    if (a.startsWith('scn:')) return [SCENARIOS[+a.slice(4)].label + '  ▸', false];
+    if (a.startsWith('xtool')) { const tl = this.xtool(); return tl ? [TOOLS[tl].label, SIM.tool === tl] : ['', false]; }
+    switch (a) {
+      case 'terrain': return [`Land: ${nameOf(TERRAINS, SIM.terrain)}  ▸`, false];
+      case 'fuel': return [`Fuel: ${nameOf(FUELMAPS, SIM.fuelMap)}  ▸`, false];
+      case 'built': return [`Buildings: ${nameOf(BUILTS, SIM.built)}  ▸`, false];
+      case 'mapsize': return [`Map: ${(L / 1000).toFixed(1)} km across  ▸`, false];
+      case 'slope': return [`Slope effect: ${onOff(p.slope)}`, p.slope];
+      case 'spotting': return [`Embers: ${onOff(p.spotting)}`, p.spotting];
+      case 'windchange': return [SIM.windChange ? 'Wind change coming…' : 'Wind change  ↻', !!SIM.windChange];
+      case 'timemap': return [`Fire map: ${onOff(p.timeMap)}`, p.timeMap];
+      case 'arrows': return [`Spread arrows: ${onOff(p.arrows)}`, p.arrows];
+      case 'grid': return [`Grid lines: ${onOff(p.grid)}`, p.grid];
+      case 'night': return [`Night: ${onOff(p.night)}`, p.night];
+      case 'streaks': return [`Wind streaks: ${onOff(p.streaks)}`, p.streaks];
+      case 'diag': return [`Diagnostics: ${onOff(SIM.showDiag)}`, SIM.showDiag];
+      case 'pause': return [p.paused ? '▶  Resume' : '❚❚  Pause', p.paused];
+      case 'resetfire': return ['↺  Reset fire', false];
+      case 'view': return [SIM.view.mode === 'table' ? 'Stand on hilltop  ▸' : '◀  Back to tabletop', SIM.view.mode !== 'table'];
+      case 'explain': return ['Explain step by step  ▶', true];
+      case 'prev': return ['◀  Back', false];
+      case 'next': return [SIM.step < STEPS.length - 1 ? 'Next  ▶' : 'Finish  ✓', true];
+      case 'replay': return [STEPS[SIM.step].manual && !SIM.started && !SIM.pending ? '▶  Run the fire' : '↺  Replay', !!STEPS[SIM.step].manual && !SIM.started && !SIM.pending];
+      case 'eq': return [SIM.showEq ? 'Hide equations' : 'Equations', SIM.showEq];
+      case 'exit': return ['✕  Exit', false];
+      case 'xtoggle': { const k = STEPS[SIM.step].toggle; return k ? [`${TOGGLE_NAMES[k]}: ${onOff(p[k])}`, p[k]] : ['', false]; }
+      default: return ['?', false];
+    }
+  },
+  tick: function () {
+    const a = this.data.action;
+    let vis = true;
+    if (a === 'prev') vis = SIM.step > 0;
+    if (a === 'replay') vis = !STEPS[SIM.step].keep;
+    if (a === 'xtoggle') vis = SIM.mode === 'explain' && !!STEPS[SIM.step].toggle;
+    if (a.startsWith('xtool')) vis = !!this.xtool();
+    setClickable(this.el, vis && panelActive(this.el));
+    this.el.object3D.visible = vis;
+    const [label, active] = this.state();
+    const tab = a.startsWith('tab:');
+    const key = label + active + this.hover;
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx, W = this.W;
+    c.clearRect(0, 0, W, 124);
+    c.fillStyle = active ? (this.hover ? '#c76a2c' : '#9c4f1f') : (this.hover ? '#2c3e55' : tab ? '#141e2c' : '#1b2738');
+    roundRect(c, 4, 4, W - 8, 116, tab ? 34 : 22); c.fill();
+    c.strokeStyle = this.hover ? '#ffd166' : 'rgba(143,163,191,0.4)'; c.lineWidth = 4;
+    roundRect(c, 4, 4, W - 8, 116, tab ? 34 : 22); c.stroke();
+    c.fillStyle = COL.text; c.textAlign = 'center'; c.textBaseline = 'middle';
+    let px = tab ? 40 : 36;
+    c.font = `600 ${px}px ${FONT}`;
+    while (px > 20 && c.measureText(label).width > W - 36) { px -= 2; c.font = `600 ${px}px ${FONT}`; }
+    c.fillText(label, W / 2, 64);
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- Wind dial: drag the marker round the rim to set where the wind comes from ----------
+AFRAME.registerComponent('ui-dial', {
+  schema: { size: { type: 'number', default: 0.42 } },
+  init: function () {
+    this.c = makeCanvasPlane(this.data.size, 512, 512);
+    const grp = new THREE.Group(); grp.add(this.c.mesh);
+    this.el.setObject3D('ui', grp);
+    this.hover = false; this.dragging = false; this.drawn = '';
+    this.el.addEventListener('mouseenter', () => { this.hover = true; });
+    this.el.addEventListener('mouseleave', () => { this.hover = false; });
+    this.el.addEventListener('mousedown', (e) => {
+      this.cursorEl = e.detail.cursorEl; this.dragging = true;
+      this.setFromHit(e.detail.intersection);
+      holdLook(this.cursorEl, () => { this.dragging = false; });
+    });
+  },
+  setFromHit: function (hit) {
+    if (!hit) return;
+    const lp = this.el.object3D.worldToLocal(hit.point.clone());
+    if (Math.hypot(lp.x, lp.y) < 0.02) return;
+    const deg = (Math.atan2(lp.x, lp.y) * 180 / Math.PI + 360) % 360;      // up on the dial is north
+    SIM.params.windDir = (Math.round(deg / 5) * 5) % 360;
+    SIM.windChange = null;
+  },
+  tick: function () {
+    const on = panelActive(this.el);
+    setClickable(this.el, on);
+    if (!on) { this.dragging = false; return; }
+    if (this.dragging && this.cursorEl && this.cursorEl.components.raycaster) {
+      this.setFromHit(this.cursorEl.components.raycaster.getIntersection(this.el));
+    }
+    const p = SIM.params, key = p.windDir + '|' + Math.round(p.windSpeed) + '|' + (this.hover || this.dragging);
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx, cx = 256, cy = 256, r = 170, hot = this.hover || this.dragging;
+    c.clearRect(0, 0, 512, 512);
+    c.fillStyle = '#101a2a'; c.beginPath(); c.arc(cx, cy, r + 6, 0, 2 * Math.PI); c.fill();
+    c.strokeStyle = hot ? '#ffd166' : 'rgba(143,163,191,0.7)'; c.lineWidth = 5;
+    c.beginPath(); c.arc(cx, cy, r, 0, 2 * Math.PI); c.stroke();
+    c.strokeStyle = 'rgba(143,163,191,0.5)'; c.lineWidth = 3;
+    for (let k = 0; k < 16; k++) {
+      const a = k * Math.PI / 8, r0 = k % 4 === 0 ? r - 22 : r - 12;
+      c.beginPath(); c.moveTo(cx + Math.sin(a) * r0, cy - Math.cos(a) * r0); c.lineTo(cx + Math.sin(a) * r, cy - Math.cos(a) * r); c.stroke();
+    }
+    c.font = `700 40px ${FONT}`; c.textAlign = 'center'; c.textBaseline = 'middle';
+    [['N', 0, -1], ['E', 1, 0], ['S', 0, 1], ['W', -1, 0]].forEach(([t, x, y]) => {
+      c.fillStyle = t === 'N' ? '#ffd166' : COL.muted; c.fillText(t, cx + x * (r + 42), cy + y * (r + 42));
+    });
+    const th = p.windDir * Math.PI / 180, fx = Math.sin(th), fy = -Math.cos(th);     // direction the wind comes FROM, on screen
+    if (p.windSpeed >= 1) {
+      // arrow blowing across the dial, away from the marker
+      const L0 = r * 0.72;
+      c.strokeStyle = COL.wind; c.fillStyle = COL.wind; c.lineWidth = 14; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(cx + fx * L0, cy + fy * L0); c.lineTo(cx - fx * (L0 - 36), cy - fy * (L0 - 36)); c.stroke();
+      const hx = cx - fx * L0, hy = cy - fy * L0, px = -fy, py = fx;
+      c.beginPath(); c.moveTo(hx, hy); c.lineTo(hx + fx * 56 + px * 30, hy + fy * 56 + py * 30);
+      c.lineTo(hx + fx * 56 - px * 30, hy + fy * 56 - py * 30); c.closePath(); c.fill();
+    } else { c.fillStyle = COL.muted; c.font = `600 40px ${FONT}`; c.fillText('calm', cx, cy); }
+    // the marker you drag
+    c.fillStyle = hot ? '#ffd166' : '#eef3f8';
+    c.beginPath(); c.arc(cx + fx * r, cy + fy * r, hot ? 26 : 21, 0, 2 * Math.PI); c.fill();
+    c.strokeStyle = '#0b1320'; c.lineWidth = 4; c.stroke();
+    this.c.tex.needsUpdate = true;
+  }
+});
+// Text beside the wind dial
+AFRAME.registerComponent('wind-readout', {
+  init: function () { this.c = makeCanvasPlane(0.62, 620, 120); this.el.object3D.add(this.c.mesh); this.drawn = ''; },
+  tick: function () {
+    if (!isShown(this.el.object3D)) return;
+    const p = SIM.params, key = p.windDir + '|' + Math.round(p.windSpeed);
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx;
+    c.clearRect(0, 0, 620, 120);
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    c.fillStyle = COL.text; c.font = `700 38px ${FONT}`;
+    c.fillText(p.windSpeed < 1 ? 'No wind' : `From the ${compassName(p.windDir)}  (${Math.round(p.windDir)}°)`, 2, 46);
+    c.fillStyle = COL.muted; c.font = `25px ${FONT}`;
+    c.fillText('Drag the white marker round the dial', 2, 92);
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- Hint line at the bottom of the control panel: what the trigger does now ----------
+AFRAME.registerComponent('tool-hint', {
+  schema: { width: { type: 'number', default: 1.4 } },
+  init: function () {
+    this.W = Math.round(1000 * this.data.width);
+    this.c = makeCanvasPlane(this.data.width, this.W, 104);
+    this.el.object3D.add(this.c.mesh);
+    this.drawn = '';
+  },
+  tick: function () {
+    if (!isShown(this.el.object3D)) return;
+    const vr = this.el.sceneEl.is('vr-mode'), v = SIM.view.mode, tl = TOOLS[SIM.tool];
+    const ctl = vr ? (v === 'table' ? 'Right thumbstick: turn and zoom the map. Left thumbstick: slide it. Click a thumbstick to reset.'
+                                    : 'Right thumbstick: turn. You are standing in the landscape at full size.')
+                   : (v === 'table' ? 'Mouse: drag to look, WASD to move. Q / E turn the map, R / F or the wheel zoom, arrow keys slide it.'
+                                    : 'Drag to look around. Q / E turn.');
+    const key = SIM.tool + ctl;
+    if (key === this.drawn) return;
+    this.drawn = key;
+    const c = this.c.ctx, W = this.W;
+    c.clearRect(0, 0, W, 104);
+    c.fillStyle = '#101a2a'; roundRect(c, 0, 0, W, 104, 18); c.fill();
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    c.font = `700 26px ${FONT}`; c.fillStyle = tl.color;
+    const head = `Trigger: ${tl.label}.  `;
+    c.fillText(head, 20, 40);
+    const x = 20 + c.measureText(head).width;
+    c.font = `25px ${FONT}`; c.fillStyle = '#d5deea';
+    let hint = tl.hint, px = 25;
+    while (px > 17 && c.measureText(hint).width > W - x - 20) { px -= 1; c.font = `${px}px ${FONT}`; }
+    c.fillText(hint, x, 40);
+    c.fillStyle = COL.muted; c.font = `22px ${FONT}`;
+    c.fillText(ctl, 20, 82);
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- Diagnostics panel: how much has burnt, by land cover, and what has happened to the houses ----------
+function moistureWord(M) {
+  return M >= 25 ? 'too wet to burn' : M < 5 ? 'extremely dry' : M < 8 ? 'very dry' : M < 12 ? 'dry' : M < 18 ? 'damp' : 'wet';
+}
+const pct = (f) => (f <= 0 ? '0%' : f < 0.001 ? '<0.1%' : f < 0.1 ? (100 * f).toFixed(1) + '%' : Math.round(100 * f) + '%');
+AFRAME.registerComponent('diag-display', {
+  init: function () {
+    this.c = makeCanvasPlane(0.8, 800, 940);
+    this.el.object3D.add(this.c.mesh);
+    this.last = 0;
+  },
+  tick: function (t) {
+    if (!isShown(this.el.object3D) || t - this.last < 250) return;
+    this.last = t;
+    const c = this.c.ctx, s = stats(), p = SIM.params, W = 800;
+    c.clearRect(0, 0, W, 940);
+    c.fillStyle = COL.panel; roundRect(c, 0, 0, W, 940, 26); c.fill();
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    c.fillStyle = COL.muted; c.font = `600 22px ${FONT}`; c.fillText('FIRE DIAGNOSTICS', 28, 42);
+    c.textAlign = 'right'; c.fillText(`${(L / 1000).toFixed(1)} km map · 10 m squares`, W - 28, 42);
+    c.textAlign = 'left'; c.fillStyle = COL.text;
+    if (SIM.started) {
+      c.font = `700 44px ${FONT}`; c.fillText(fmtTime(s.elapsed), 28, 98);
+      c.fillStyle = COL.muted; c.font = `22px ${FONT}`; c.fillText(p.paused ? 'paused' : 'since the first fire started', 28, 128);
+    } else {
+      c.font = `700 36px ${FONT}`; c.fillText('No fire yet', 28, 94);
+      c.fillStyle = COL.muted; c.font = `22px ${FONT}`; c.fillText('Choose “Start fire” and point at the land', 28, 126);
+    }
+    c.textAlign = 'right'; c.fillStyle = COL.wind; c.font = `600 25px ${FONT}`;
+    c.fillText(p.windSpeed < 1 ? 'No wind' : `Wind ${Math.round(p.windSpeed)} km/h from ${compassName(p.windDir)}`, W - 28, 92);
+    c.fillStyle = '#cfa96b'; c.font = `23px ${FONT}`;
+    c.fillText(`Fuel moisture ${p.moisture.toFixed(1)}% (${moistureWord(p.moisture)})`, W - 28, 126);
+
+    // headline numbers
+    const cells = [['Area burnt', `${s.areaHa < 10 ? s.areaHa.toFixed(1) : Math.round(s.areaHa)} ha`],
+                   ['Head-fire speed', SIM.started && s.flaming ? `${s.headKmh.toFixed(1)} km/h` : '–'],
+                   ['Flame length', SIM.started && s.flaming ? `${s.flameLen < 10 ? s.flameLen.toFixed(1) : Math.round(s.flameLen)} m` : '–'],
+                   ['Spot fires', p.spotting ? String(s.spots) : 'off']];
+    cells.forEach(([k, v], i) => {
+      const x = 28 + i * 190;
+      c.fillStyle = '#131f33'; roundRect(c, x, 150, 176, 92, 14); c.fill();
+      c.textAlign = 'left'; c.fillStyle = COL.muted; c.font = `21px ${FONT}`; c.fillText(k, x + 14, 182);
+      c.fillStyle = COL.text; c.font = `700 30px ${FONT}`; c.fillText(v, x + 14, 224);
+    });
+
+    // proportion burning and burnt: whole map and each land cover
+    c.textAlign = 'left'; c.fillStyle = COL.muted; c.font = `600 22px ${FONT}`;
+    c.fillText('HOW MUCH HAS BURNT', 28, 286);
+    const bar = (y, name, o, colour) => {
+      const x0 = 28, bw = W - 56, share = o.tot / (N * N);
+      c.fillStyle = COL.text; c.font = `600 26px ${FONT}`; c.textAlign = 'left'; c.fillText(name, x0, y);
+      c.fillStyle = COL.muted; c.font = `21px ${FONT}`;
+      if (name !== 'Whole map') c.fillText(o.tot ? `${pct(share)} of the map` : 'none on this map', x0 + c.measureText(name + '  ').width + 26, y);
+      c.textAlign = 'right'; c.font = `600 24px ${FONT}`;
+      if (o.tot) {
+        const fb = o.burnt / o.tot, fg = o.burning / o.tot;
+        c.fillStyle = '#ff9a4d'; c.fillText(`${pct(fg)} burning`, W - 28, y);
+        c.fillStyle = COL.text; c.fillText(`${pct(fb)} burnt   `, W - 28 - c.measureText(`${pct(fg)} burning`).width - 4, y);
+        c.fillStyle = colour; roundRect(c, x0, y + 12, bw, 26, 8); c.fill();
+        c.fillStyle = '#2a2725'; c.fillRect(x0, y + 12, bw * fb, 26);
+        c.fillStyle = '#ff7a2a'; c.fillRect(x0 + bw * fb, y + 12, Math.max(fg > 0 ? 3 : 0, bw * fg), 26);
+        c.strokeStyle = 'rgba(255,255,255,0.25)'; c.lineWidth = 2; roundRect(c, x0, y + 12, bw, 26, 8); c.stroke();
+      } else { c.fillStyle = '#1a2536'; roundRect(c, x0, y + 12, bw, 26, 8); c.fill(); }
+    };
+    bar(326, 'Whole map', s.all, '#70805a');
+    bar(404, 'Grass', s.grass, '#c9a65a');
+    bar(482, 'Forest', s.forest, '#4d6b39');
+
+    // houses
+    const h = s.houses, yH = 560;
+    c.textAlign = 'left'; c.fillStyle = COL.text; c.font = `600 26px ${FONT}`; c.fillText('Houses', 28, yH);
+    if (h.n) {
+      const safe = h.n - h.burning - h.lost, x0 = 28, bw = W - 56;
+      c.textAlign = 'right'; c.font = `600 24px ${FONT}`;
+      c.fillStyle = '#ff9a4d'; const tB = `${h.burning} burning`; c.fillText(tB, W - 28, yH);
+      c.fillStyle = COL.text; const tL = `${h.lost} lost   `; c.fillText(tL, W - 28 - c.measureText(tB).width - 4, yH);
+      c.fillStyle = '#9fd8a8'; c.fillText(`${safe} standing   `, W - 28 - c.measureText(tB).width - c.measureText(tL).width - 8, yH);
+      c.fillStyle = '#d9dde2'; roundRect(c, x0, yH + 12, bw, 26, 8); c.fill();
+      c.fillStyle = '#2a2725'; c.fillRect(x0, yH + 12, bw * h.lost / h.n, 26);
+      c.fillStyle = '#ff7a2a'; c.fillRect(x0 + bw * h.lost / h.n, yH + 12, bw * h.burning / h.n, 26);
+      c.strokeStyle = 'rgba(255,255,255,0.25)'; c.lineWidth = 2; roundRect(c, x0, yH + 12, bw, 26, 8); c.stroke();
+      if (h.lost + h.burning) {
+        c.textAlign = 'left'; c.fillStyle = COL.muted; c.font = `21px ${FONT}`;
+        c.fillText(`${h.embers} of the ${h.lost + h.burning} caught fire from embers`, x0, yH + 66);
+      }
+    } else {
+      c.fillStyle = COL.muted; c.font = `21px ${FONT}`; c.fillText('none on this map (add them on the Landscape tab)', 130, yH);
+    }
+
+    // graph: share burnt over time
+    const gx = 78, gy = 668, gw = W - 78 - 30, gh = 200, H = SIM.hist;
+    c.textAlign = 'left'; c.fillStyle = COL.muted; c.font = `600 22px ${FONT}`; c.fillText('SHARE BURNT OVER TIME', 28, 652);
+    c.fillStyle = '#0a121e'; c.fillRect(gx, gy, gw, gh);
+    let ymax = 0.1; const tmax = Math.max(30, s.elapsed);
+    for (const q of H) ymax = Math.max(ymax, q[1], q[2], q[3], q[4]);
+    ymax = Math.min(1, Math.ceil(ymax * 10) / 10);
+    c.font = `20px ${FONT}`; c.textAlign = 'right'; c.textBaseline = 'middle';
+    for (let k = 0; k <= 2; k++) {
+      const yy = gy + gh - gh * k / 2;
+      c.strokeStyle = 'rgba(143,163,191,0.22)'; c.lineWidth = 1.5; c.beginPath(); c.moveTo(gx, yy); c.lineTo(gx + gw, yy); c.stroke();
+      c.fillStyle = COL.muted; c.fillText(Math.round(100 * ymax * k / 2) + '%', gx - 8, yy);
+    }
+    c.textBaseline = 'alphabetic'; c.textAlign = 'center';
+    c.fillText('0', gx, gy + gh + 24); c.fillText(fmtTime(tmax), gx + gw - 40, gy + gh + 24);
+    const series = [[1, '#ffffff', 'Whole map'], [2, '#d9b75f', 'Grass'], [3, '#6f9a52', 'Forest']];
+    if (h.n) series.push([4, '#ff6b5b', 'Houses']);
+    for (const [k, colr] of series) {
+      if (H.length < 2) break;
+      c.strokeStyle = colr; c.lineWidth = k === 1 ? 4 : 3; c.beginPath();
+      H.forEach((q, i) => { const xx = gx + gw * q[0] / tmax, yy = gy + gh - gh * Math.min(1, q[k] / ymax); if (i) c.lineTo(xx, yy); else c.moveTo(xx, yy); });
+      c.stroke();
+    }
+    let lx = gx; c.textAlign = 'left'; c.font = `21px ${FONT}`; c.textBaseline = 'middle';
+    for (const [, colr, name] of series) {
+      c.fillStyle = colr; c.fillRect(lx, gy + gh + 44, 26, 6);
+      c.fillStyle = COL.text; c.fillText(name, lx + 34, gy + gh + 48); lx += 34 + c.measureText(name).width + 28;
+    }
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- Explainer text panel ----------
+AFRAME.registerComponent('explain-display', {
+  init: function () {
+    this.c = makeCanvasPlane(1.24, 1024, 620);
+    this.el.object3D.add(this.c.mesh);
+    this.last = 0;
+  },
+  tick: function (t) {
+    if (SIM.mode !== 'explain' || t - this.last < 150) return;
+    this.last = t;
+    const st = STEPS[SIM.step], c = this.c.ctx, s = stats(), p = SIM.params;
+    c.clearRect(0, 0, 1024, 620);
+    c.fillStyle = COL.panel; roundRect(c, 0, 0, 1024, 620, 28); c.fill();
+    c.textAlign = 'left'; c.textBaseline = 'alphabetic';
+    for (let i = 0; i < STEPS.length; i++) {
+      c.fillStyle = i === SIM.step ? '#ffd166' : i < SIM.step ? '#e07a3c' : '#2b3a4f';
+      c.beginPath(); c.arc(44 + i * 28, 44, 9, 0, 2 * Math.PI); c.fill();
+    }
+    c.fillStyle = COL.muted; c.font = `600 24px ${FONT}`;
+    c.fillText(`STEP ${SIM.step + 1} OF ${STEPS.length}`, 44 + STEPS.length * 28 + 16, 53);
+    c.fillStyle = COL.text; c.font = `700 46px ${FONT}`; c.fillText(st.title, 40, 118);
+    c.font = `27px ${FONT}`; c.fillStyle = '#d5deea';
+    const lines = wrapLines(c, st.text, 948);
+    lines.forEach((ln, k) => c.fillText(ln, 40, 164 + k * 35));
+    let y = 164 + lines.length * 35 + 2;
+    if (SIM.showEq) {
+      c.font = `600 25px ${FONT}`;
+      const el = wrapLines(c, st.eq, 920);
+      c.fillStyle = '#16233a'; roundRect(c, 32, y - 8, 960, 20 + el.length * 32, 14); c.fill();
+      c.fillStyle = '#ffd166'; el.forEach((ln, k) => c.fillText(ln, 50, y + 22 + k * 32));
+    }
+    // live status line
+    c.fillStyle = '#16233a'; roundRect(c, 24, 556, 976, 50, 14); c.fill();
+    c.font = `600 25px ${FONT}`; c.fillStyle = COL.text;
+    const wind = p.windSpeed < 1 ? 'No wind' : `Wind ${Math.round(p.windSpeed)} km/h from ${compassName(p.windDir)}`;
+    const parts = SIM.started ? [fmtTime(s.elapsed), `${Math.round(s.areaHa)} ha burnt`, `head fire ${s.headKmh.toFixed(1)} km/h`, wind]
+                              : [st.manual && !SIM.pending ? 'Ready: press Run the fire' : st.keep ? 'Free play' : 'Starting…', wind];
+    if (SIM.started && s.houses.n) parts.splice(2, 1, `${s.houses.lost + s.houses.burning} of ${s.houses.n} houses lost`);
+    else if (SIM.started && p.spotting) parts.splice(3, 0, `${s.spots} spot fires`);
+    c.fillText(parts.join('   ·   '), 44, 590);
+    this.c.tex.needsUpdate = true;
+  }
+});
+
+// ---------- Step title floating above the map in explainer mode ----------
+AFRAME.registerComponent('explain-title', {
+  init: function () {
+    this.sp = makeLabelSprite('', '#ffffff', 2.0, 60);
+    this.el.object3D.add(this.sp);
+  },
+  tick: function () {
+    this.sp.visible = SIM.mode === 'explain' && SIM.view.mode === 'table';
+    if (this.sp.visible) this.sp.setText(STEPS[SIM.step].title);
+  }
+});
+
+// ---------- In VR, raise or lower the panels to match the viewer's actual eye height ----------
+AFRAME.registerComponent('auto-height', {
+  schema: { target: { type: 'selector' } },
+  init: function () {
+    const v = new THREE.Vector3();
+    this.el.addEventListener('enter-vr', () => {
+      setTimeout(() => {
+        this.el.camera.el.object3D.getWorldPosition(v);
+        if (v.y > 0.4) this.data.target.object3D.position.y = v.y - 1.6;
+      }, 1000);
+    });
+    this.el.addEventListener('exit-vr', () => { this.data.target.object3D.position.y = 0; });
+  }
+});
+
+    </script>
+  </head>
+  <body>
+    <!--
+      BUSHFIRE SPREAD in VR, version 2
+      Desktop: drag to look around, WASD to move, click buttons and drag sliders; click the land to use a tool.
+      Q / E turn the map, R / F or the mouse wheel zoom, arrow keys slide it.
+      Quest: open in the browser, press the VR button. Point with either controller and pull the trigger
+      to use buttons, sliders and tools. Right thumbstick turns and zooms the map, left thumbstick slides it.
+    -->
+    <a-scene background="color: #0b0f16"
+             light="defaultLightsEnabled: false"
+             renderer="antialias: true; colorManagement: true; foveationLevel: 1"
+             cursor="rayOrigin: mouse; fuse: false"
+             raycaster="objects: .clickable; far: 20"
+             sim-runner sky-dome terrain-tools auto-height="target: #stage">
+
+      <a-entity floor-disc></a-entity>
+
+      <!-- Everything in #stage is shifted up or down in VR to match your eye height -->
+      <a-entity id="stage">
+
+        <!-- The landscape: a tabletop model, or full size when you "stand here" -->
+        <a-entity id="world" fire-world></a-entity>
+        <a-entity explain-title position="0 1.75 -1.9"></a-entity>
+
+        <!-- Diagnostics panel (left) -->
+        <a-entity id="diag" show-if="flag: showDiag" position="-1.0 1.08 -0.65" rotation="-25 42 0">
+          <a-entity grab-move="target: #diag; label: Grab here to move panel; width: 0.5" position="0 0.53 0.002"></a-entity>
+          <a-plane width="0.84" height="0.98" position="0 0 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
+          <a-plane width="0.82" height="0.96" position="0 0 -0.002" material="shader: flat; color: #0b1320"></a-plane>
+          <a-entity diag-display position="0 0 0.001"></a-entity>
+        </a-entity>
+
+        <!-- Control panel (right): four tabs, with the controls you always need along the bottom -->
+        <a-entity id="panel" show-if="mode: main" position="0.98 1.0 -0.6" rotation="-35 -40 0">
+          <a-entity grab-move="target: #panel; label: Grab here to move panel; width: 0.6" position="0 0.52 0.002"></a-entity>
+          <a-plane width="1.50" height="0.98" position="0 -0.01 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
+          <a-plane width="1.48" height="0.96" position="0 -0.01 -0.002" material="shader: flat; color: #0b1320"></a-plane>
+
+          <a-entity ui-button="action: tab:fire; width: 0.345" position="-0.5325 0.40 0.002"></a-entity>
+          <a-entity ui-button="action: tab:weather; width: 0.345" position="-0.1775 0.40 0.002"></a-entity>
+          <a-entity ui-button="action: tab:land; width: 0.345" position="0.1775 0.40 0.002"></a-entity>
+          <a-entity ui-button="action: tab:view; width: 0.345" position="0.5325 0.40 0.002"></a-entity>
+          <a-plane width="1.42" height="0.004" position="0 0.34 0.001" material="shader: flat; color: #9c4f1f"></a-plane>
+
+          <!-- Fire tab -->
+          <a-entity show-if="tab: fire">
+            <a-entity ui-label="text: LIGHT A FIRE; width: 0.6" position="-0.40 0.30 0.002"></a-entity>
+            <a-entity ui-button="action: tool:ignite; width: 0.6" position="-0.40 0.215 0.002"></a-entity>
+            <a-entity ui-label="text: SWITCH PARTS OF THE MODEL ON OR OFF; width: 0.62" position="-0.39 0.115 0.002"></a-entity>
+            <a-entity ui-button="action: spotting; width: 0.295" position="-0.5525 0.03 0.002"></a-entity>
+            <a-entity ui-button="action: slope; width: 0.295" position="-0.2475 0.03 0.002"></a-entity>
+            <a-entity ui-label="text: OR START FROM A READY-MADE SCENE; width: 0.62" position="0.39 0.30 0.002"></a-entity>
+            <a-entity ui-button="action: scn:0; width: 0.62" position="0.39 0.215 0.002"></a-entity>
+            <a-entity ui-button="action: scn:1; width: 0.62" position="0.39 0.122 0.002"></a-entity>
+            <a-entity ui-button="action: scn:2; width: 0.62" position="0.39 0.03 0.002"></a-entity>
+            <a-entity ui-label="text: Choose Start fire, then point at the land and pull the trigger.; width: 1.4; color: #d5deea; size: 21" position="0 -0.075 0.002"></a-entity>
+            <a-entity ui-label="text: Use the other tabs to change the weather, reshape the land, add roads and houses, or change the view.; width: 1.4; size: 19" position="0 -0.125 0.002"></a-entity>
+          </a-entity>
+
+          <!-- Weather tab -->
+          <a-entity show-if="tab: weather">
+            <a-entity ui-label="text: WIND DIRECTION; width: 0.5" position="-0.44 0.30 0.002"></a-entity>
+            <a-entity ui-dial="size: 0.4" position="-0.47 0.075 0.002"></a-entity>
+            <a-entity wind-readout position="0.37 0.25 0.002"></a-entity>
+            <a-entity ui-slider="key: windSpeed; min: 0; max: 80; step: 1; decimals: 0; label: Wind speed; unit: km/h; width: 0.62"
+                      position="0.37 0.125 0.002"></a-entity>
+            <a-entity ui-slider="key: moisture; min: 2; max: 25; step: 0.5; decimals: 1; label: Fuel moisture; unit: %; width: 0.62"
+                      position="0.37 0.025 0.002"></a-entity>
+            <a-entity ui-button="action: windchange; width: 0.62" position="0.37 -0.085 0.002"></a-entity>
+          </a-entity>
+
+          <!-- Landscape tab -->
+          <a-entity show-if="tab: land">
+            <a-entity ui-label="text: THE LAND (changing these starts a fresh map); width: 0.9" position="-0.25 0.30 0.002"></a-entity>
+            <a-entity ui-button="action: terrain; width: 0.345" position="-0.5325 0.225 0.002"></a-entity>
+            <a-entity ui-button="action: fuel; width: 0.345" position="-0.1775 0.225 0.002"></a-entity>
+            <a-entity ui-button="action: built; width: 0.345" position="0.1775 0.225 0.002"></a-entity>
+            <a-entity ui-button="action: mapsize; width: 0.345" position="0.5325 0.225 0.002"></a-entity>
+            <a-entity ui-label="text: TOOLS (pick one, then point at the land and hold the trigger); width: 1.1" position="-0.15 0.135 0.002"></a-entity>
+            <a-entity ui-button="action: tool:trail; width: 0.345" position="-0.5325 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:road; width: 0.345" position="-0.1775 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:house; width: 0.345" position="0.1775 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:clear; width: 0.345" position="0.5325 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: tool:forest; width: 0.345" position="-0.5325 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:grass; width: 0.345" position="-0.1775 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:raise; width: 0.345" position="0.1775 -0.035 0.002"></a-entity>
+            <a-entity ui-button="action: tool:lower; width: 0.345" position="0.5325 -0.035 0.002"></a-entity>
+            <a-entity ui-label="text: Trails, roads, houses and cleared ground stay when you reset the fire.; width: 1.4; size: 19" position="0 -0.125 0.002"></a-entity>
+          </a-entity>
+
+          <!-- View tab -->
+          <a-entity show-if="tab: view">
+            <a-entity ui-label="text: WHERE YOU STAND; width: 0.6" position="-0.40 0.30 0.002"></a-entity>
+            <a-entity ui-button="action: tool:stand; width: 0.345" position="-0.5325 0.225 0.002"></a-entity>
+            <a-entity ui-button="action: view; width: 0.345" position="-0.1775 0.225 0.002"></a-entity>
+            <a-entity ui-label="text: PANELS AND LIGHT; width: 0.6" position="0.31 0.30 0.002"></a-entity>
+            <a-entity ui-button="action: diag; width: 0.345" position="0.1775 0.225 0.002"></a-entity>
+            <a-entity ui-button="action: night; width: 0.345" position="0.5325 0.225 0.002"></a-entity>
+            <a-entity ui-label="text: SHOW ON THE MAP; width: 0.6" position="-0.40 0.135 0.002"></a-entity>
+            <a-entity ui-button="action: timemap; width: 0.345" position="-0.5325 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: arrows; width: 0.345" position="-0.1775 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: grid; width: 0.345" position="0.1775 0.06 0.002"></a-entity>
+            <a-entity ui-button="action: streaks; width: 0.345" position="0.5325 0.06 0.002"></a-entity>
+            <a-entity ui-label="text: The fire map draws a line every 10 minutes where the fire had reached. Spread arrows show how fast the fire edge is moving.; width: 1.4; size: 19" position="0 -0.03 0.002"></a-entity>
+          </a-entity>
+
+          <!-- Always there: run controls, the explainer and a reminder of what the trigger does -->
+          <a-plane width="1.42" height="0.003" position="0 -0.175 0.001" material="shader: flat; color: #2a3b55"></a-plane>
+          <a-entity ui-button="action: pause; width: 0.27" position="-0.575 -0.25 0.002"></a-entity>
+          <a-entity ui-button="action: resetfire; width: 0.27" position="-0.295 -0.25 0.002"></a-entity>
+          <a-entity ui-slider="key: speed; min: 0.5; max: 20; step: 0.5; decimals: 1; label: Speed; unit: min/s; width: 0.4"
+                    position="0.07 -0.245 0.002"></a-entity>
+          <a-entity ui-button="action: explain; width: 0.40" position="0.51 -0.25 0.002"></a-entity>
+          <a-entity tool-hint="width: 1.42" position="0 -0.385 0.001"></a-entity>
+        </a-entity>
+
+        <!-- Explainer panel (shown only in explainer mode) -->
+        <a-entity id="explainer" show-if="mode: explain" position="0.98 1.0 -0.6" rotation="-35 -40 0">
+          <a-entity grab-move="target: #explainer; label: Grab here to move panel; width: 0.6" position="0 0.60 0.002"></a-entity>
+          <a-plane width="1.34" height="1.20" position="0 -0.03 -0.004" material="shader: flat; color: #3a2a1f"></a-plane>
+          <a-plane width="1.32" height="1.18" position="0 -0.03 -0.002" material="shader: flat; color: #0b1320"></a-plane>
+
+          <a-entity explain-display position="0 0.17 0.001"></a-entity>
+
+          <a-entity ui-slider="dynamic: true; key: moisture; min: 2; max: 25; label: Slider; width: 0.74"
+                    position="-0.2 -0.25 0.002"></a-entity>
+          <a-entity ui-button="action: xtoggle; width: 0.34" position="0.44 -0.25 0.002"></a-entity>
+
+          <a-entity ui-button="action: xtool0; width: 0.3" position="-0.465 -0.35 0.002"></a-entity>
+          <a-entity ui-button="action: xtool1; width: 0.3" position="-0.155 -0.35 0.002"></a-entity>
+          <a-entity ui-button="action: xtool2; width: 0.3" position="0.155 -0.35 0.002"></a-entity>
+
+          <a-entity ui-button="action: prev; width: 0.23" position="-0.5 -0.45 0.002"></a-entity>
+          <a-entity ui-button="action: next; width: 0.23" position="-0.25 -0.45 0.002"></a-entity>
+          <a-entity ui-button="action: replay; width: 0.23" position="0 -0.45 0.002"></a-entity>
+          <a-entity ui-button="action: eq; width: 0.23" position="0.25 -0.45 0.002"></a-entity>
+          <a-entity ui-button="action: exit; width: 0.23" position="0.5 -0.45 0.002"></a-entity>
+          <a-entity tool-hint="width: 1.26" position="0 -0.555 0.001"></a-entity>
+        </a-entity>
+
+      </a-entity>
+
+      <!-- Camera and Quest controllers (laser pointers) -->
+      <a-entity id="rig">
+        <a-entity camera="near: 0.05; far: 20000" look-controls wasd-controls position="0 1.6 0"></a-entity>
+        <a-entity id="handL" laser-controls="hand: left" raycaster="objects: .clickable; far: 8; lineColor: #ffcf9f; lineOpacity: 0.7"></a-entity>
+        <a-entity id="handR" laser-controls="hand: right" raycaster="objects: .clickable; far: 8; lineColor: #ffcf9f; lineOpacity: 0.7"></a-entity>
+      </a-entity>
+    </a-scene>
+  </body>
+</html>
