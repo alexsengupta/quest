@@ -43,7 +43,7 @@ const S = {
   lat: 15, hemi: 'S',
   m1: { SST: 28, RH: 80, moist: true, plot: 'profile' },
   m2: { R0: 500, plot: 'v' },
-  m3: { friction: true, drag: 1, circuit: true, forces: false, isobars: true }
+  m3: { friction: true, drag: 1, circuit: true, forces: false, isobars: true, real: false, cut: false, light: false }
 };
 function fCor() { return 2 * OMEGA * Math.sin(S.lat * Math.PI / 180) * (S.hemi === 'S' ? -1 : 1); }
 
@@ -79,11 +79,12 @@ TH.parcel = function (SSTc, RHpct, moist) {
   const Tp = new Float64Array(N), B = new Float64Array(N), Td = new Float64Array(N);
   Tp[0] = T; let lcl = null;
   for (let i = 1; i < N; i++) {
+    const hyd = T / Te[i - 1];                       // pressure falls along the environment's profile, so dT/dz = (parcel lapse rate) x Tparcel/Tenv
     if (!moist || r0 < TH.rsat(T, p[i - 1])) {
-      T -= g / cp * dz;
+      T -= g / cp * hyd * dz;
       if (moist && lcl === null && r0 >= TH.rsat(T, p[i])) lcl = i * dz;
     } else {
-      T -= TH.gm(T, p[i - 1]) * dz;
+      T -= TH.gm(T, p[i - 1]) * hyd * dz;
     }
     Tp[i] = T;
   }
@@ -185,19 +186,27 @@ const world = new THREE.Group(); scene.add(world);
 /* lights, sky, floor */
 world.add(new THREE.HemisphereLight(0xcfe0ff, 0x1a2333, 1.1));
 const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(3, 8, 4); world.add(sun);
+const ENV = { day: 0, sunDir: new THREE.Vector3(3, 8, 4).normalize() };
 {
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false,
+    uniforms: { uDay: { value: 0 }, uSun: { value: ENV.sunDir } },
     vertexShader: 'varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
-    fragmentShader: `varying vec3 vP; void main(){ float h = vP.y;
+    fragmentShader: `uniform float uDay; uniform vec3 uSun; varying vec3 vP; void main(){ vec3 d = normalize(vP); float h = d.y;
       vec3 top = vec3(0.03,0.06,0.14), hor = vec3(0.10,0.16,0.27), bot = vec3(0.02,0.03,0.05);
       vec3 c = h > 0.0 ? mix(hor, top, pow(h, 0.6)) : mix(hor, bot, pow(-h, 0.4));
-      gl_FragColor = vec4(c, 1.0); }`
+      vec3 dtop = vec3(0.07,0.20,0.47), dhor = vec3(0.50,0.62,0.76), dbot = vec3(0.04,0.10,0.17);
+      vec3 dc = h > 0.0 ? mix(dhor, dtop, pow(h, 0.45)) : mix(dhor, dbot, pow(-h, 0.3));
+      float s = max(dot(d, uSun), 0.0);
+      dc += vec3(1.0,0.95,0.85) * (smoothstep(0.9993, 0.9997, s) + 0.35*pow(s, 60.0) + 0.12*pow(s, 8.0));
+      gl_FragColor = vec4(mix(c, dc, uDay), 1.0); }`
   });
   const sky = new THREE.Mesh(new THREE.SphereGeometry(80, 32, 16), skyMat); sky.renderOrder = -10; world.add(sky);
   const floor = new THREE.Mesh(new THREE.CircleGeometry(30, 64), new THREE.MeshStandardMaterial({ color: 0x0b111c, roughness: 1 }));
   floor.rotation.x = -Math.PI / 2; world.add(floor);
   const grid = new THREE.GridHelper(40, 40, 0x1f2e46, 0x152033); grid.position.y = 0.002; world.add(grid);
+  ENV.skyMat = skyMat; ENV.floor = floor; ENV.grid = grid;
+  ENV.floorNight = new THREE.Color(0x0b111c); ENV.floorDay = new THREE.Color(0x0c2238);
 }
 const dotTex = (() => {
   const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
@@ -385,7 +394,44 @@ const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(RD + 0.03, RD * 0.7, 
   new THREE.MeshStandardMaterial({ color: 0x1b2638, roughness: 0.8, metalness: 0.1 }));
 pedestal.position.y = (TABLE_Y - 0.01) / 2; table.add(pedestal);
 const stormRoot = new THREE.Group(); stormRoot.position.y = TABLE_Y; table.add(stormRoot);
-const disc = new THREE.Mesh(new THREE.CircleGeometry(RD, 128), waterMaterial(0x14548a));
+/* Sea under the storm. Diagram look when uReal = 0. When uReal = 1 the foam cover follows the model's near-surface wind
+   (whitecap fraction W = 3.84e-6 U^3.41, Monahan & O'Muircheartaigh 1980, extrapolated to hurricane winds), drawn as
+   streaks along the inflow spirals, with a darker sea under the cloud canopy. */
+function stormSeaMaterial(base) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uT: { value: 0 }, uCol: { value: new THREE.Color(base) }, uReal: { value: 0 }, uSign: { value: -1 }, uF: { value: 3.77e-5 },
+      uHSinv: { value: 500000 }, uRm: { value: 40e3 }, uB: { value: 1.6 }, uDPB: { value: 6957 } },
+    vertexShader: 'varying vec2 vU; void main(){ vU = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+    fragmentShader: `uniform float uT, uReal, uSign, uF, uHSinv, uRm, uB, uDPB; uniform vec3 uCol; varying vec2 vU;
+      const float TA = 0.4663;                       // tan(25 deg): inflow angle of the streaks
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
+      float pn(vec2 x, vec2 per){ vec2 i = floor(x), f = fract(x); f = f*f*(3.0-2.0*f);
+        float a = hash(mod(i,per)), b = hash(mod(i+vec2(1.0,0.0),per)), c = hash(mod(i+vec2(0.0,1.0),per)), d = hash(mod(i+vec2(1.0,1.0),per));
+        return mix(mix(a,b,f.x), mix(c,d,f.x), f.y); }
+      float layer(float lr, float th, float adv, float off){
+        float c = lr + uSign*TA*th;                  // constant along an inflow spiral
+        vec2 q = vec2(c*(160.0/(6.28318*TA)) + off, (th - uSign*adv)*(24.0/6.28318) + off);
+        return 0.65*pn(q, vec2(160.0,24.0)) + 0.35*pn(q*2.0 + 7.0, vec2(320.0,48.0)); }
+      void main(){ vec2 p = vU*6.0;
+        float w = sin(p.x*1.7+uT*0.9)*0.5 + sin(p.y*2.3-uT*1.1)*0.5 + sin((p.x+p.y)*3.1+uT*1.7)*0.35;
+        vec3 simple = uCol*(0.85+0.12*w);
+        if (uReal < 0.01) { gl_FragColor = vec4(simple, 1.0); return; }
+        float r = max(length(vU)*uHSinv, 3000.0), th = atan(vU.y, vU.x);
+        float a = pow(uRm/r, uB), P = uDPB*a/r*exp(-a), hf = 0.5*r*uF;
+        float U = 0.8*(sqrt(r*P + hf*hf) - hf);      // near-surface wind, m/s
+        float W = clamp(3.84e-6*pow(max(U, 0.01), 3.41), 0.0, 1.0);
+        float om = U/r*900.0, lr = log(r/uRm);
+        float p1 = fract(uT/3.0), p2 = fract(uT/3.0 + 0.5);
+        float n = mix(layer(lr, th, om*p1*3.0, 0.0), layer(lr, th, om*p2*3.0, 37.0), abs(2.0*p1 - 1.0));
+        float thr = mix(0.80, 0.22, W);
+        float foam = smoothstep(thr - 0.10, thr + 0.10, n) * smoothstep(0.0, 0.03, W);
+        float shadow = smoothstep(360000.0, 150000.0, r) * smoothstep(0.75*uRm, 1.3*uRm, r);
+        vec3 deep = mix(vec3(0.03,0.17,0.33), vec3(0.09,0.17,0.21), shadow) * (0.9 + 0.10*w + (0.3 + 1.1*clamp(U/25.0, 0.0, 1.0))*(n - 0.5));
+        vec3 real = mix(deep, vec3(0.90,0.93,0.95)*(1.0 - 0.38*shadow), foam);
+        gl_FragColor = vec4(mix(simple, real, uReal), 1.0); }`
+  });
+}
+const disc = new THREE.Mesh(new THREE.CircleGeometry(RD, 128), stormSeaMaterial(0x14548a));
 disc.rotation.x = -Math.PI / 2; disc.position.y = 0.001; stormRoot.add(disc);
 const scaleLabel = makeLabel('', { size: 0.045, center: [0.5, 0] }); scaleLabel.position.set(0, 0.03, RD + 0.02); table.add(scaleLabel);
 function applyView() {
@@ -527,7 +573,7 @@ M3.N = M3.NBL + M3.NAL; stormRoot.add(M3.group);
   M3.slab = new THREE.Mesh(new THREE.CylinderGeometry(RD, RD, VX.h * M3.VS, 96, 1, true),
     new THREE.MeshBasicMaterial({ color: 0x7fb8ff, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }));
   M3.slab.position.y = VX.h * M3.VS / 2; G.add(M3.slab);
-  const slabLab = makeLabel('Boundary layer (lowest 1 km)', { size: 0.03, center: [0, 0.5] }); slabLab.position.set(RD + 0.02, VX.h * M3.VS / 2, 0); G.add(slabLab);
+  const slabLab = M3.slabLab = makeLabel('Boundary layer (lowest 1 km)', { size: 0.03, center: [0, 0.5] }); slabLab.position.set(RD + 0.02, VX.h * M3.VS / 2, 0); G.add(slabLab);
   const eg = new THREE.CylinderGeometry(2.3 * VX.Rm * M3.HS, 1.15 * VX.Rm * M3.HS, 13e3 * M3.VS, 64, 8, true);
   M3.eyewall = new THREE.Mesh(eg, new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false, roughness: 1 }));
   M3.eyewall.position.y = (1e3 + 6.5e3) * M3.VS; G.add(M3.eyewall);
@@ -581,6 +627,129 @@ M3.spawn = function (i, initial) {
   M3.rUp[i] = VX.Rm * (1.1 + Math.random() * 0.35);
   void f;
 };
+/* Realistic dressing: cloud, rain. Positions follow the typical structure of a mature cyclone; they are drawn, not calculated.
+   Cloud puffs are camera-facing quads placed in (radius, angle, height) and carried round at a share of the local balanced wind.
+   Rainband puffs only show where a two-armed spiral pattern passes over them. */
+(function buildWeather() {
+  const HS = M3.HS, VS = M3.VS, Rm = VX.Rm, rnd = Math.random;
+  const vgA = r => Math.abs(VX.vg(r));
+  const puffTex = (() => {
+    const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
+    for (let k = 0; k < 9; k++) {
+      const a = rnd() * 6.283, d = k ? 14 + rnd() * 20 : 0, px = 64 + Math.cos(a) * d, py = 64 + Math.sin(a) * d, R = k ? 20 + rnd() * 14 : 40;
+      const gr = x.createRadialGradient(px, py, 0, px, py, R);
+      gr.addColorStop(0, 'rgba(255,255,255,0.55)'); gr.addColorStop(0.5, 'rgba(255,255,255,0.3)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+      x.fillStyle = gr; x.fillRect(0, 0, 128, 128);
+    }
+    return new THREE.CanvasTexture(c);
+  })();
+  const P = [];                                    // r(m), theta, z(m), size(m), omega(rad/s), kind, shade, alpha
+  const add = (r, z, size, om, kind, shade, alpha) => P.push([r, rnd() * 6.2832, z, size, om, kind, shade, alpha]);
+  for (let i = 0; i < 480; i++) {                  // 0: eyewall, sloping outward with height
+    const zf = Math.pow(rnd(), 0.8), z = 700 + zf * 13300;
+    const rIn = Rm * (1.05 + 1.0 * zf * zf), r = rIn + rnd() * rnd() * 26e3 * (1 + 0.8 * zf);
+    add(r, z, (22 + rnd() * 16) * 1e3, vgA(Rm * 1.1) * Rm * 1.1 / (r * r), 0, 0.35 + 0.65 * zf, 0.9);
+  }
+  for (let i = 0; i < 700; i++) {                  // 1: canopy (outflow cirrus), thinning outward
+    const u = Math.pow(rnd(), 1.4), r = Rm * 2.1 + 10e3 + u * 320e3, edge = r / 420e3;
+    add(r, 14200 - 2600 * edge - rnd() * 1300, (46 + rnd() * 40) * 1e3, 0.3 * vgA(r) / r, 1, 0.92 + 0.08 * rnd(), 0.9 * (1 - 0.7 * edge));
+  }
+  for (let i = 0; i < 1500; i++) {                 // 2: rainbands
+    const r = (85 + 390 * Math.pow(rnd(), 0.75)) * 1e3, zf = rnd() * rnd(), z = 900 + zf * 9500;
+    add(r, z, (26 + rnd() * 22) * 1e3, 0.7 * vgA(r) / r, 2, 0.4 + 0.6 * Math.sqrt(zf) + 0.1 * rnd(), 0.9);
+  }
+  for (let i = 0; i < 110; i++) {                  // 3: scattered low cumulus
+    const r = (200 + 340 * Math.sqrt(rnd())) * 1e3;
+    add(r, 1100 + rnd() * 1300, (14 + rnd() * 12) * 1e3, 0.8 * vgA(r) / r, 3, 0.75 + 0.25 * rnd(), 0.55);
+  }
+  for (let i = 0; i < 340; i++) {                  // 5: layered cloud filling the space between the eyewall and the canopy edge
+    const u = rnd(), r = Rm * 1.5 + u * 170e3, zTop = 13000 - 4000 * u, zf = Math.sqrt(rnd()), z = 3500 + zf * (zTop - 3500);
+    if (r < Rm * (1.3 + 1.0 * Math.pow((z - 700) / 13300, 2))) { i--; continue; }
+    add(r, z, (36 + rnd() * 26) * 1e3, 0.5 * vgA(r) / r, 5, 0.45 + 0.5 * zf, 0.8);
+  }
+  for (let i = 0; i < 140; i++) {                  // 4: grey rain veil under the eyewall
+    const r = Rm * (1.0 + rnd() * 0.55);
+    add(r, 150 + rnd() * 700, (16 + rnd() * 10) * 1e3, vgA(r) / r, 4, 0.2, 0.3);
+  }
+  // The puffs are not depth-sorted each frame. Instead there are two copies of the list, one ordered bottom-up (drawn when the
+  // viewer is above the cloud) and one top-down (viewer below), so nearer layers are painted over farther ones.
+  P.forEach(q => q.push(rnd()));
+  const base = new THREE.PlaneGeometry(1, 1), n = P.length;
+  const makeGeo = list => {
+    const cyl = new Float32Array(n * 3), par = new Float32Array(n * 4), col = new Float32Array(n * 2);
+    list.forEach((q, i) => { cyl.set([q[0] * HS, q[1], q[2] * VS], i * 3); par.set([q[3] * HS, q[4], q[8], q[5]], i * 4); col.set([q[6], q[7]], i * 2); });
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.index = base.index; geo.setAttribute('position', base.attributes.position); geo.setAttribute('uv', base.attributes.uv);
+    geo.setAttribute('aCyl', new THREE.InstancedBufferAttribute(cyl, 3));
+    geo.setAttribute('aPar', new THREE.InstancedBufferAttribute(par, 4));
+    geo.setAttribute('aCol', new THREE.InstancedBufferAttribute(col, 2));
+    geo.instanceCount = n; return geo;
+  };
+  P.sort((a, b) => a[2] - b[2]);
+  const geo = makeGeo(P), geoDown = makeGeo(P.slice().reverse());
+  const common = `uniform float uT, uSign, uCut, uPat, uRmL;
+    float bandMask(float rr, float th){ float ph = th + uSign*2.7*log(rr) - uSign*uPat;
+      return smoothstep(0.25, 0.62, 0.6*cos(2.0*ph) + 0.4*cos(ph + 1.3)) * smoothstep(1.9, 2.8, rr) * (1.0 - smoothstep(10.0, 12.0, rr)); }
+    float cutMask(float th){ float d = abs(atan(sin(th + 1.5708), cos(th + 1.5708))); return mix(1.0, smoothstep(0.80, 0.98, d), uCut); }`;
+  const U = { uT: { value: 0 }, uSign: { value: -1 }, uCut: { value: 0 }, uPat: { value: 0 }, uRmL: { value: Rm * HS }, uKeep: { value: 1 },
+    uSun: { value: ENV.sunDir }, uMap: { value: puffTex }, uClock: { value: 0 } };
+  M3.wU = U;
+  const mat = new THREE.ShaderMaterial({
+    uniforms: U, transparent: true, depthWrite: false,
+    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; attribute vec2 aCol; uniform float uKeep; uniform vec3 uSun;
+      varying vec2 vUv; varying float vA; varying float vShade; varying float vKind;
+      void main(){ float kind = aPar.w, seed = aPar.z, r = aCyl.x;
+        float th = aCyl.y + uSign*aPar.y*uT;
+        vec3 c = vec3(cos(th)*r, aCyl.z, -sin(th)*r);
+        float a = cutMask(th);
+        if (kind > 1.5 && kind < 2.5) a *= bandMask(r/uRmL, th);
+        if (seed > uKeep) a = 0.0;
+        float sc = length(modelMatrix[0].xyz);
+        vec4 wp = modelMatrix*vec4(c, 1.0); vec4 mv = viewMatrix*wp;
+        float s = a < 0.02 ? 0.0 : aPar.x*sc*(0.55 + 0.45*a);
+        float ang = seed*6.2832; vec2 p = position.xy;
+        mv.xy += vec2(cos(ang)*p.x - sin(ang)*p.y, sin(ang)*p.x + cos(ang)*p.y)*s;
+        a *= smoothstep(0.15, 0.5, -mv.z);
+        vec3 toCam = cameraPosition - wp.xyz;
+        float above = smoothstep(-0.10, 0.25, toCam.y/max(length(toCam), 0.2));   // cloud bases look grey from below
+        vShade = aCol.x*mix(0.55, 1.0, above) + 0.10*dot(normalize(c.xz + 1e-5), normalize(uSun.xz));
+        vA = a*aCol.y; vUv = uv; vKind = kind;
+        gl_Position = projectionMatrix*mv; }`,
+    fragmentShader: `uniform sampler2D uMap; varying vec2 vUv; varying float vA; varying float vShade; varying float vKind;
+      void main(){ float al = texture2D(uMap, vUv).a*vA; if (al < 0.012) discard;
+        vec3 colr = mix(vec3(0.40,0.44,0.51), vec3(1.0,1.0,1.0), clamp(vShade, 0.0, 1.0));
+        if (vKind > 3.5) colr = vec3(0.42,0.47,0.55);
+        gl_FragColor = vec4(colr, al); }`
+  });
+  M3.clouds = new THREE.Mesh(geo, mat); M3.clouds.frustumCulled = false; M3.clouds.renderOrder = 3; M3.clouds.visible = false; M3.group.add(M3.clouds);
+  M3.cloudGeoUp = geo; M3.cloudGeoDown = geoDown;
+
+  // rain streaks under the eyewall and the rainbands
+  const NR = 1500, rc = new Float32Array(NR * 6), rp = new Float32Array(NR * 8), dummy = new Float32Array(NR * 6);
+  for (let i = 0; i < NR; i++) {
+    const eye = i < 500, r = eye ? Rm * (1.0 + rnd() * 0.7) : (90 + 380 * Math.pow(rnd(), 0.8)) * 1e3, th = rnd() * 6.2832;
+    const top = (eye ? 2500 + rnd() * 2500 : 1500 + rnd() * 2000) * VS, om = (eye ? 1 : 0.7) * vgA(r) / r, seed = rnd();
+    for (let e = 0; e < 2; e++) { rc.set([r * HS, th, top], i * 6 + e * 3); rp.set([om, seed, eye ? 0 : 1, e], i * 8 + e * 4); }
+  }
+  const rg = new THREE.BufferGeometry();
+  rg.setAttribute('position', new THREE.BufferAttribute(dummy, 3));
+  rg.setAttribute('aCyl', new THREE.BufferAttribute(rc, 3)); rg.setAttribute('aPar', new THREE.BufferAttribute(rp, 4));
+  const rmat = new THREE.ShaderMaterial({
+    uniforms: U, transparent: true, depthWrite: false,
+    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; uniform float uClock; varying float vA;
+      void main(){ float r = aCyl.x, th = aCyl.y + uSign*aPar.x*uT;
+        float a = cutMask(th); if (aPar.z > 0.5) a *= bandMask(r/uRmL, th);
+        float ph = fract(uClock*1.3 + aPar.y), len = 0.032;
+        float y = aCyl.z*(1.0 - ph) + len*(1.0 - aPar.w);
+        vec3 c = vec3(cos(th)*r, max(y, 0.0), -sin(th)*r);
+        c.xz += uSign*vec2(-sin(th), -cos(th))*(0.010*aPar.w);      // lower end is carried downwind
+        vA = a*0.75*smoothstep(0.0, 0.12, ph)*smoothstep(1.0, 0.9, ph);
+        gl_Position = projectionMatrix*modelViewMatrix*vec4(c, 1.0); }`,
+    fragmentShader: 'varying float vA; void main(){ if (vA < 0.01) discard; gl_FragColor = vec4(0.72, 0.80, 0.92, vA); }'
+  });
+  M3.rain = new THREE.LineSegments(rg, rmat); M3.rain.frustumCulled = false; M3.rain.renderOrder = 2; M3.rain.visible = false; M3.group.add(M3.rain);
+})();
+M3.simT = 0; M3.clock = 0;
 M3.reset = function () { for (let i = 0; i < M3.N; i++) M3.spawn(i, true); M3.stats.vt.fill(NaN); M3.stats.ur.fill(NaN); plotDirty = true; };
 M3.accel = function (x, y, u, v, fric, out) {
   const r = Math.hypot(x, y), P = VX.pgf(r), s = Math.hypot(u, v), f = fCor();
@@ -610,7 +779,7 @@ M3.step = function (i, dt) {
     }
     if (r > 560e3 && !M3.dying[i]) M3.dying[i] = 1;
   } else if (ph === 1) {                            // eyewall ascent (kinematic), M conserved
-    M3.z[i] += 4.5 * dt;
+    M3.z[i] += 2.5 * dt;
     const zf = clamp((M3.z[i] - 700) / (M3.zTop[i] - 700), 0, 1);
     const r = M3.r0[i] * (1 + 1.0 * zf * zf);
     const vt = (M3.M[i] - f * r * r / 2) / r;
@@ -709,6 +878,18 @@ M3.update = function (dt, t) {
     const A = M3.arrows.vel; A.position.copy(base); A.setDirection(new THREE.Vector3(u, 0, -v).normalize()); A.setLength(0.14, 0.03, 0.018);
   }
   disc.material.uniforms.uT.value = t;
+  // realistic layers
+  M3.simT += simDt; if (sp > 0) M3.clock += dt;
+  const sg = Math.sign(fCor() || 1), U = M3.wU;
+  U.uT.value = M3.simT; U.uPat.value = M3.simT * 1.5e-5; U.uSign.value = sg; U.uClock.value = M3.clock;
+  U.uCut.value += ((S.m3.cut ? 1 : 0) - U.uCut.value) * Math.min(1, dt * 4);
+  U.uKeep.value = S.m3.light ? 0.55 : 1;
+  if (M3.clouds.visible) {
+    const cp = new THREE.Vector3(), sp2 = new THREE.Vector3(); sceneEl.camera.getWorldPosition(cp); stormRoot.getWorldPosition(sp2);
+    const want = cp.y > sp2.y + 8000 * M3.VS * stormRoot.scale.y ? M3.cloudGeoUp : M3.cloudGeoDown;
+    if (M3.clouds.geometry !== want) M3.clouds.geometry = want;
+  }
+  const du = disc.material.uniforms; du.uSign.value = sg; du.uF.value = Math.abs(fCor()); du.uHSinv.value = 1 / M3.HS;
 };
 
 /* =====================================================================
@@ -786,9 +967,9 @@ function slider(id, x, y, w, label, min, max, step, get, set, fmt, marks) {
 /* ---------------- explainer content ---------------- */
 const STEPS = [
   { mod: 3, title: 'Building a cyclone, piece by piece',
-    text: "A tropical cyclone is a heat engine that runs on energy from a warm ocean. This app builds one up in stages:\n1  Fuel: why warm, moist air rises.\n2  Spin: where the rotation comes from.\n3  Inflow: how friction near the sea draws air into the storm.\nLater parts will add the heat engine, the eye and the ocean's response. The storm on the table is a preview of part 3.",
+    text: "A tropical cyclone is a heat engine that runs on energy from a warm ocean. This app builds one up in stages:\n1  Fuel: why warm, moist air rises.\n2  Spin: where the rotation comes from.\n3  Inflow: how friction near the sea draws air into the storm.\nThe last step puts cloud, rain and a wind-whipped sea on top. Later parts will add the heat engine, the eye and the ocean's response. The storm on the table is a preview of part 3.",
     tryThis: 'Point a controller at a button and pull the trigger. Drag a panel by its title bar. Left stick moves you, right stick turns. On a computer: click, drag to look, W A S D to move.',
-    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
   { mod: 1, title: 'The ocean is the fuel tank',
     text: 'Cyclones take their energy from the sea, mostly as water vapour rather than as warmth. Evaporating 1 kg of water takes about 2.5 million joules (latent heat), and that energy is released again when the vapour condenses in clouds.\nWarm water evaporates more readily: the amount of vapour air can hold rises by about 7% for every 1°C (the Clausius–Clapeyron relation). The plot shows this curve and the air just above the sea.',
     tryThis: "Move the sea temperature slider. Watch the vapour content and the 'hidden heat' it carries.",
@@ -798,11 +979,11 @@ const STEPS = [
     tryThis: "Press 'Lift parcel'. Watch its temperature tag, and the buoyancy bar beside the column (blue: colder than its surroundings).",
     setup() { Object.assign(S.m1, { moist: false, plot: 'profile', SST: 28, RH: 80 }); } },
   { mod: 1, title: 'Now add moisture',
-    text: 'Now the parcel carries vapour from the sea. It still cools at 9.8°C per km until it becomes saturated at cloud base (the lifting condensation level). Above that, vapour condenses and releases its latent heat, so the parcel cools only 4 to 6°C per km.\nOnce it is warmer than its surroundings (the level of free convection) it rises on its own, up to the cold, stable stratosphere at about 15 km: a thunderstorm tower.',
+    text: 'Now the parcel carries vapour from the sea. It still cools at 9.8°C per km until it becomes saturated at cloud base (the lifting condensation level). Above that, vapour condenses and releases its latent heat, so the parcel cools only 4 to 6°C per km in the warm lower atmosphere (the rate creeps back toward 9.8 higher up, as the vapour runs out).\nOnce it is warmer than its surroundings (the level of free convection) it rises on its own, up to the cold, stable stratosphere at about 15 km: a thunderstorm tower.',
     tryThis: "Press 'Lift parcel'. Red shading on the plot marks where the parcel is buoyant. Its area (CAPE) is the energy available to drive updrafts.",
     setup() { Object.assign(S.m1, { moist: true, plot: 'profile', SST: 28, RH: 80 }); } },
   { mod: 1, title: 'Warmer sea, more fuel',
-    text: 'Cooler water or drier air gives less vapour, a higher cloud base and less CAPE. In this typical tropical atmosphere, air over a sea cooler than about 26°C can barely rise on its own. That is the origin of the rule of thumb that cyclones need water warmer than about 26°C.\nCaveats: the threshold is not fixed, because what matters is the sea compared with the air above it, and both warm as the climate warms. This parcel also never mixes with its surroundings, so real clouds are much less buoyant.',
+    text: 'Cooler water or drier air gives less vapour, a higher cloud base and less CAPE. Observations show cyclones rarely form over water cooler than about 26.5°C. This model gives a similar cut-off: at 80% humidity, air over a sea cooler than about 25 to 26°C cannot rise on its own.\nCaveats: the match is partly built in, because the surrounding air here is fixed at typical tropical values. What matters is the sea compared with the air above it, and both warm as the climate warms, so the threshold is not a constant. This parcel also never mixes with its surroundings, so real clouds are much less buoyant.',
     tryThis: 'With humidity at 80%, find the sea temperature below which the parcel can no longer rise freely.',
     setup() { Object.assign(S.m1, { moist: true, plot: 'profile' }); } },
   { mod: 2, title: "Earth's spin",
@@ -814,7 +995,7 @@ const STEPS = [
     tryThis: "Press 'Pull ring inward'. The white trails show the paths of some of the air, as seen from the ground.",
     setup() { S.m2.plot = 'v'; S.m2.R0 = 500; } },
   { mod: 2, title: 'Far too fast',
-    text: 'Pulling air in from 500 km to 30 km at 15° latitude gives about 150 m/s (550 km/h). The strongest cyclones ever measured reach about 90 m/s, and typical ones much less.\nSomething must remove angular momentum on the way in: friction with the sea surface (part 3). The plot compares the ring with the wind profile of a typical cyclone.',
+    text: 'Pulling air in from 500 km to 30 km at 15° latitude gives about 155 m/s (560 km/h). The strongest cyclone winds ever measured are about 95 m/s (Hurricane Patricia, 2015), and typical ones much less.\nSomething must remove angular momentum on the way in: friction with the sea surface (part 3). The plot compares the ring with the wind profile of a typical cyclone.',
     tryThis: 'Change the start radius and the latitude, then pull again. Which matters more?',
     setup() { S.m2.plot = 'v'; } },
   { mod: 2, title: 'Which way does it turn?',
@@ -824,19 +1005,23 @@ const STEPS = [
   { mod: 3, title: 'Balanced flow above the surface',
     text: 'This is a mature cyclone, with low pressure at the centre (the rings are isobars every 5 hPa). Away from the surface, air circles in near balance: the inward push of the pressure gradient is matched by the outward Coriolis and centrifugal effects. This is gradient wind balance, the curved-flow cousin of geostrophic balance in ocean currents.\nFriction is switched off for now, so air just goes round: nothing flows in.',
     tryThis: 'Watch the yellow parcel and its force arrows (key on the plot panel).',
-    setup() { Object.assign(S.m3, { friction: false, circuit: false, forces: true, isobars: true, drag: 1 }); } },
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: false, circuit: false, forces: true, isobars: true, drag: 1 }); } },
   { mod: 3, title: 'Friction near the sea',
     text: 'Within about 1 km of the surface (the boundary layer), friction with the sea slows the wind. A slower parcel feels weaker Coriolis and centrifugal effects, so the pressure gradient wins and the air turns inward, spiralling across the isobars at roughly 20 to 30°.\nOceanographers know this as Ekman-layer physics: the same reason flow converges in the bottom boundary layer under a cyclonic eddy.',
     tryThis: 'Compare the lowest layer (spiralling in) with the air above it (circling). The plot shows the inflow speed.',
-    setup() { Object.assign(S.m3, { friction: true, circuit: false, forces: true, isobars: true, drag: 1 }); } },
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: true, circuit: false, forces: true, isobars: true, drag: 1 }); } },
   { mod: 3, title: 'Where does the air go?',
-    text: 'Air converging near the centre cannot go down, so it rises in a ring near the strongest winds: the eyewall. At the top, around 14 km, it spreads outward.\nHere the rising and outflow are drawn from the known pattern; only the inflow is calculated. Notice that outflowing air slows its spin and far out turns the other way: angular momentum conservation from part 2, run in reverse.',
+    text: 'Air converging near the centre cannot go down, so it rises in a ring near the strongest winds: the eyewall. At the top, around 14 km, it spreads outward. (In reality some air also leaks up through the top of the boundary layer further out.)\nHere the rising and outflow are drawn from the known pattern; only the inflow is calculated. Notice that outflowing air slows its spin and far out turns the other way: angular momentum conservation from part 2, run in reverse.',
     tryThis: 'Follow the yellow parcel all the way round the circuit.',
-    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
   { mod: 3, title: 'Rougher surfaces',
     text: 'Raise the surface drag to mimic land, with trees and buildings. The inflow angle grows and air reaches the centre faster, but it loses more angular momentum on the way. Over land a real cyclone also loses its fuel supply from part 1, so it decays.\nIn this part the pressure field is held fixed, so the storm cannot spin down. That feedback needs the full simulation.',
     tryThis: 'Set the drag to the land end and watch the inflow angle on the plot.',
-    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } }
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
+  { mod: 3, title: 'The whole storm',
+    text: "Here the diagram is dressed as a real cyclone. Each feature marks a process from the earlier parts.\nThe towering ring of cloud is the eyewall, where inflowing air rises and its vapour condenses. The eye inside it is clear. The flat sheet of cloud on top is the outflow spreading away. Foam on the sea follows the wind: calm in the eye, almost white under the eyewall.\nHow real is it? The winds are the model's, and the foam cover is estimated from them. The clouds, rain and spiral rainbands are drawn to match a typical cyclone; this model does not produce them.",
+    tryThis: "Set Clouds to 'Cut-away' to see inside. Then choose 'Stand inside' and walk to the centre with the left stick: there is blue sky above the eye.",
+    setup() { S.lat = 15; Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: false, drag: 1, real: true, cut: false }); S.speed = 0.5; } }
 ];
 const MODFIRST = { 0: 0, 1: 1, 2: 5, 3: 9 };
 
@@ -917,6 +1102,13 @@ const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.7
       y += 68;
       W.push(...seg('hemi', X, y, Wd, 56, [['S', 'Southern Hemisphere'], ['N', 'Northern']], S.hemi, v => { S.hemi = v; resetModule(); }, 25));
       y += 68;
+      W.push(...seg('real', X, y, Wd, 56, [[false, 'Diagram'], [true, 'Realistic (cloud, rain, sea)']], S.m3.real, v => { S.m3.real = v; }, 25));
+      y += 68;
+      if (S.m3.real) {
+        W.push(...seg('cut', X, y, 410, 56, [[false, 'Clouds: full'], [true, 'Cut-away']], S.m3.cut, v => { S.m3.cut = v; }, 23));
+        W.push(...seg('light', X + 430, y, 410, 56, [[false, 'Detail: full'], [true, 'Light']], S.m3.light, v => { S.m3.light = v; }, 23));
+        y += 68;
+      }
     }
     if (S.mod !== 1) {
       W.push({ id: 'lab3', type: 'text', x: X, y, w: Wd, text: 'Size', size: 24, color: C.dim }); y += 36;
@@ -1014,13 +1206,13 @@ function drawPlot(ctx, DW, DH) {
       line(ctx, pts, '#ffe07a', 3);
       const typ = []; for (let r = 5; r <= 800; r += 5) typ.push([a.X(r), a.Y(Math.abs(VX.vg(r * 1e3)))]);
       line(ctx, typ, '#9fb3cf', 2.5, [8, 6]);
-      line(ctx, [[a.X(0), a.Y(90)], [a.X(800), a.Y(90)]], '#ff7a6b', 1.5, [3, 5]);
+      line(ctx, [[a.X(0), a.Y(95)], [a.X(800), a.Y(95)]], '#ff7a6b', 1.5, [3, 5]);
       const v = Math.abs(M2.v());
       ctx.fillStyle = '#ffe07a'; ctx.beginPath(); ctx.arc(a.X(M2.r / 1e3), a.Y(clamp(v, 0, 250)), 9, 0, 7); ctx.fill();
       ctx.font = '500 18px system-ui, sans-serif';
       ctx.fillStyle = '#ffe07a'; ctx.fillText('ring, angular momentum kept', a.X(330), a.Y(232));
       ctx.fillStyle = '#9fb3cf'; ctx.fillText('typical cyclone (dashed)', a.X(330), a.Y(210));
-      ctx.fillStyle = '#ff7a6b'; ctx.fillText('strongest measured ≈ 90 m/s', a.X(330), a.Y(98));
+      ctx.fillStyle = '#ff7a6b'; ctx.fillText('strongest measured ≈ 95 m/s', a.X(330), a.Y(104));
       ctx.font = '400 21px system-ui, sans-serif';
       const rows = [['f', (f * 1e5).toFixed(2) + ' ×10⁻⁵ /s'], ['Start radius', R0 + ' km'], ['Radius now', (M2.r / 1e3).toFixed(0) + ' km'], ['Wind', v.toFixed(0) + ' m/s'], ['', (v * 3.6).toFixed(0) + ' km/h'], ['Turning', M2.v() === 0 ? '–' : ((M2.v() > 0) ? 'anticlockwise' : 'clockwise')]];
       rows.forEach(([k, val], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 706, 104 + i * 76); ctx.fillStyle = C.text; ctx.font = '600 22px system-ui, sans-serif'; ctx.fillText(val, 706, 130 + i * 76); ctx.font = '400 21px system-ui, sans-serif'; });
@@ -1065,12 +1257,20 @@ function showModule() {
 }
 function goStep(i) {
   const prev = S.mod;
+  if (S.m3.real) S.speed = 1;
+  S.m3.real = false; S.m3.cut = false;
   S.step = i; const st = STEPS[i]; S.mod = st.mod; st.setup(); S.paused = false;
   showModule();
   if (S.mod === 1) M1.reset(); else if (S.mod === 2) M2.reset(); else M3.reset();
   void prev; markAll();
 }
-function applyIsobars() { M3.isobars.visible = S.m3.isobars; M3.eyewall.visible = S.m3.circuit; }
+function applyIsobars() {
+  const real = S.mod === 3 && S.m3.real;
+  M3.isobars.visible = S.m3.isobars; M3.eyewall.visible = S.m3.circuit && !real;
+  M3.slab.visible = M3.slabLab.visible = !real;
+  M3.clouds.visible = M3.rain.visible = real;
+  ENV.grid.visible = !real;
+}
 
 /* =====================================================================
    INPUT: controllers, mouse, thumbsticks
@@ -1140,7 +1340,7 @@ window.addEventListener('mousedown', e => {
 }, true);
 window.addEventListener('mousemove', e => { if (sceneEl.canvas) updMouse(e); }, true);
 window.addEventListener('mouseup', () => pointerUp(ptrs.M), true);
-sceneEl.addEventListener('enter-vr', () => { document.getElementById('hint').style.display = 'none'; mouse.inside = false; });
+sceneEl.addEventListener('enter-vr', () => { document.getElementById('hint').style.display = 'none'; mouse.inside = false; try { sceneEl.renderer.xr.setFoveation(1); } catch (e) {} });
 sceneEl.addEventListener('exit-vr', () => { document.getElementById('hint').style.display = ''; });
 
 /* =====================================================================
@@ -1181,6 +1381,9 @@ AFRAME.registerComponent('cyclone-app', {
     // simulation
     if (S.mod === 1) M1.update(dt, ts); else if (S.mod === 2) M2.update(dt, ts); else M3.update(dt, ts);
     applyIsobars();
+    ENV.day += ((S.mod === 3 && S.m3.real ? 1 : 0) - ENV.day) * Math.min(1, dt * 3);
+    ENV.skyMat.uniforms.uDay.value = ENV.day; disc.material.uniforms.uReal.value = S.mod === 3 ? ENV.day : 0;
+    ENV.floor.material.color.copy(ENV.floorNight).lerp(ENV.floorDay, ENV.day);
     // panels
     fpsN++; fpsT += dt; if (fpsT > 1) { fpsTxt = (fpsN / fpsT).toFixed(0) + ' fps'; fpsN = 0; fpsT = 0; }
     plotT -= dt;
@@ -1190,7 +1393,7 @@ AFRAME.registerComponent('cyclone-app', {
   }
 });
 sceneEl.setAttribute('cyclone-app', '');
-window.APP = { S, M1, M2, M3, TH, VX, goStep, panels, markAll, resetModule, pointerDown, ptrs };
+window.APP = { S, M1, M2, M3, TH, VX, ENV, goStep, panels, markAll, resetModule, pointerDown, ptrs };
 M1.reset(); M2.reset();
 goStep(0);
 }
