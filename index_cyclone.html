@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How a Tropical Cyclone Works (VR) · Part 1</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://cdn.jsdelivr.net/npm/aframe@1.7.1/dist/aframe-v1.7.1.min.js"></script>
+<style>
+  body { margin: 0; background: #05070d; }
+  #hint { position: fixed; left: 12px; bottom: 12px; z-index: 10; color: #cfe3ff; font: 13px system-ui, sans-serif;
+          background: rgba(10,20,40,0.75); padding: 8px 12px; border-radius: 8px; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="hint">Computer: click buttons on the panels · drag empty space to look · W A S D to move · drag a panel by its title bar</div>
+<a-scene renderer="antialias: true; colorManagement: true" loading-screen="enabled: false" background="color: #05070d">
+  <a-entity id="rig">
+    <a-entity id="cam" camera position="0 1.6 0" look-controls="pointerLockEnabled: false" wasd-controls="acceleration: 18"></a-entity>
+    <a-entity id="handL" laser-controls="hand: left" raycaster="objects: .ui; far: 6; lineColor: #8fd3ff; lineOpacity: 0.6"></a-entity>
+    <a-entity id="handR" laser-controls="hand: right" raycaster="objects: .ui; far: 6; lineColor: #8fd3ff; lineOpacity: 0.6"></a-entity>
+  </a-entity>
+</a-scene>
+
+<script>
+/* =====================================================================
+   How a Tropical Cyclone Works, Part 1 (Fuel, Spin, Inflow)
+   Single-file A-Frame 1.7 app for Meta Quest (also runs on desktop).
+   Module 1: parcel thermodynamics in a fixed tropical sounding.
+   Module 2: angular momentum conservation of a converging ring.
+   Module 3: slab boundary layer inflow in a fixed Holland (1980) vortex;
+             eyewall ascent and outflow are kinematic (drawn, not solved).
+   ===================================================================== */
+(function () {
+'use strict';
+const THREE = AFRAME.THREE;
+
+/* ---------------- constants ---------------- */
+const g = 9.81, Rd = 287.04, cp = 1005, Lv = 2.5e6, EPS = 0.622, OMEGA = 7.292e-5;
+
+/* ---------------- shared state ---------------- */
+const S = {
+  step: 0, mod: 3, paused: false, speed: 1, view: 'table',
+  lat: 15, hemi: 'S',
+  m1: { SST: 28, RH: 80, moist: true, plot: 'profile' },
+  m2: { R0: 500, plot: 'v' },
+  m3: { friction: true, drag: 1, circuit: true, forces: false, isobars: true }
+};
+function fCor() { return 2 * OMEGA * Math.sin(S.lat * Math.PI / 180) * (S.hemi === 'S' ? -1 : 1); }
+
+/* =====================================================================
+   MODULE 1 PHYSICS: moist thermodynamics
+   ===================================================================== */
+const TH = { dz: 50, N: 401 };            // 0 to 20 km
+TH.esat = T => { const c = T - 273.15; return 611.2 * Math.exp(17.67 * c / (c + 243.5)); };   // Bolton (1980), Pa
+TH.rsat = (T, p) => { const e = TH.esat(T); return EPS * e / (p - e); };
+TH.gm = (T, p) => { const r = TH.rsat(T, p); return g * (1 + Lv * r / (Rd * T)) / (cp + Lv * Lv * r * EPS / (Rd * T * T)); };
+(function buildEnv() {
+  // Mean tropical sounding, close to Jordan (1958): pressure (hPa), temperature (C)
+  const JP = [1013, 1000, 850, 700, 500, 400, 300, 250, 200, 150, 100, 70, 50];
+  const JT = [26.3, 25.6, 17.5, 8.6, -6.6, -17.1, -32.3, -42.2, -54.3, -66.2, -73.5, -67.0, -60.0];
+  const zs = [0];
+  for (let k = 1; k < JP.length; k++) {
+    const Tm = 0.5 * (JT[k] + JT[k - 1]) + 273.15;
+    zs.push(zs[k - 1] + Rd * Tm / g * Math.log(JP[k - 1] / JP[k]));
+  }
+  TH.Te = new Float64Array(TH.N); TH.pe = new Float64Array(TH.N);
+  for (let i = 0; i < TH.N; i++) {
+    const z = i * TH.dz;
+    let k = 0; while (k < zs.length - 2 && zs[k + 1] <= z) k++;
+    const f = (z - zs[k]) / (zs[k + 1] - zs[k]);
+    TH.Te[i] = JT[k] + f * (JT[k + 1] - JT[k]) + 273.15;
+    TH.pe[i] = Math.exp(Math.log(JP[k]) + f * (Math.log(JP[k + 1]) - Math.log(JP[k]))) * 100;
+  }
+})();
+TH.parcel = function (SSTc, RHpct, moist) {
+  const N = TH.N, dz = TH.dz, Te = TH.Te, p = TH.pe;
+  let T = SSTc + 273.15 - 1.0;                       // air just above the sea is ~1 C cooler than the sea
+  const r0 = moist ? (RHpct / 100) * TH.rsat(T, p[0]) : 0;
+  const Tp = new Float64Array(N), B = new Float64Array(N), Td = new Float64Array(N);
+  Tp[0] = T; let lcl = null;
+  for (let i = 1; i < N; i++) {
+    if (!moist || r0 < TH.rsat(T, p[i - 1])) {
+      T -= g / cp * dz;
+      if (moist && lcl === null && r0 >= TH.rsat(T, p[i])) lcl = i * dz;
+    } else {
+      T -= TH.gm(T, p[i - 1]) * dz;
+    }
+    Tp[i] = T;
+  }
+  for (let i = 0; i < N; i++) { B[i] = g * (Tp[i] - Te[i]) / Te[i]; Td[i] = Tp[0] - g / cp * i * dz; }
+  let lfc = null, el = null, cape = 0, cin = 0;
+  for (let i = 1; i < N; i++) {
+    if (lfc === null) {
+      if (B[i] > 0 && lcl !== null && i * dz >= lcl) lfc = i * dz; else cin += Math.min(B[i], 0) * dz;
+    } else if (el === null) {
+      if (B[i] > 0) cape += B[i] * dz; else el = i * dz;
+    }
+  }
+  if (lfc === null) cin = null;
+  return { Tp, B, Td, lcl, lfc, el, cape, cin, r0, Tair: Tp[0], moist };
+};
+TH.at = (arr, z) => {
+  const x = Math.max(0, Math.min(TH.N - 1.001, z / TH.dz)); const i = Math.floor(x), f = x - i;
+  return arr[i] * (1 - f) + arr[i + 1] * f;
+};
+
+/* =====================================================================
+   MODULE 3 PHYSICS: Holland (1980) pressure field
+   ===================================================================== */
+const VX = { dP: 5000, Rm: 40e3, B: 1.6, rho: 1.15, pEnv: 1010, h: 1000, Cd0: 1.5e-3 };
+VX.pgf = r => { const a = Math.pow(VX.Rm / r, VX.B); return VX.dP * VX.B / VX.rho * a / r * Math.exp(-a); }; // (1/rho) dp/dr
+VX.vg = r => { const f = fCor(); return Math.sign(f || 1) * (Math.sqrt(r * VX.pgf(r) + (r * f / 2) ** 2) - Math.abs(r * f) / 2); };
+VX.p = r => VX.pEnv - VX.dP / 100 + VX.dP / 100 * Math.exp(-Math.pow(VX.Rm / r, VX.B)); // hPa
+VX.rOfP = P => { const fr = (P - (VX.pEnv - VX.dP / 100)) / (VX.dP / 100); return VX.Rm / Math.pow(-Math.log(fr), 1 / VX.B); };
+
+/* =====================================================================
+   small helpers
+   ===================================================================== */
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, t) => a + (b - a) * t;
+function speedColor(s, max, out) {
+  const stops = [[0, 0.17, 0.36, 1.0], [0.33, 0.1, 0.83, 1.0], [0.62, 1.0, 0.88, 0.3], [1, 1.0, 0.23, 0.18]];
+  const t = clamp(s / max, 0, 1);
+  let k = 0; while (k < stops.length - 2 && t > stops[k + 1][0]) k++;
+  const a = stops[k], b = stops[k + 1], u = (t - a[0]) / (b[0] - a[0]);
+  out.setRGB(lerp(a[1], b[1], u), lerp(a[2], b[2], u), lerp(a[3], b[3], u), THREE.SRGBColorSpace);
+  return out;
+}
+function wrapText(ctx, text, maxW) {
+  const out = [];
+  for (const para of text.split('\n')) {
+    if (!para) { out.push(''); continue; }
+    let line = '';
+    for (const w of para.split(' ')) {
+      const t = line ? line + ' ' + w : w;
+      if (ctx.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t;
+    }
+    out.push(line);
+  }
+  return out;
+}
+function canvasTex(c) { const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4; return t; }
+
+/* text label sprite, re-drawable */
+function makeLabel(text, o = {}) {
+  const font = o.font || 44, size = o.size || 0.05;
+  const c = document.createElement('canvas'), ctx = c.getContext('2d');
+  let tex = canvasTex(c);
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, toneMapped: false });
+  const s = new THREE.Sprite(mat);
+  s.userData.set = function (txt, color) {
+    const lines = String(txt).split('\n');
+    ctx.font = `600 ${font}px system-ui, sans-serif`;
+    const tw = Math.ceil(Math.max(...lines.map(l => ctx.measureText(l).width))) + font, w = o.fixedW ? Math.max(o.fixedW, Math.ceil(tw / 128) * 128) : tw;
+    const h = Math.ceil(font * 1.35 * lines.length + font * 0.4);
+    if (c.width !== w || c.height !== h) {
+      c.width = w; c.height = h;
+      if (s.userData.used) { tex.dispose(); tex = canvasTex(c); mat.map = tex; mat.needsUpdate = true; }
+    }
+    s.userData.used = true;
+    ctx.clearRect(0, 0, w, h);
+    if (o.bg !== null) { ctx.fillStyle = o.bg || 'rgba(8,16,32,0.72)'; ctx.beginPath(); ctx.roundRect(0, 0, w, h, font * 0.35); ctx.fill(); }
+    ctx.font = `600 ${font}px system-ui, sans-serif`; ctx.fillStyle = color || o.color || '#eaf2ff'; ctx.textBaseline = 'middle';
+    lines.forEach((l, i) => ctx.fillText(l, font / 2, font * 0.2 + font * 1.35 * (i + 0.5)));
+    tex.needsUpdate = true;
+    const lineH = size;
+    s.scale.set(lineH * w / (font * 1.35), lineH * h / (font * 1.35), 1);
+  };
+  if (o.center) s.center.set(o.center[0], o.center[1]);
+  s.userData.set(text);
+  s.renderOrder = 5;
+  return s;
+}
+
+/* =====================================================================
+   SCENE
+   ===================================================================== */
+const sceneEl = document.querySelector('a-scene');
+function start() {
+const scene = sceneEl.object3D;
+const camEl = document.getElementById('cam');
+const rig = document.getElementById('rig').object3D;
+const world = new THREE.Group(); scene.add(world);
+
+/* lights, sky, floor */
+world.add(new THREE.HemisphereLight(0xcfe0ff, 0x1a2333, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(3, 8, 4); world.add(sun);
+{
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false,
+    vertexShader: 'varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+    fragmentShader: `varying vec3 vP; void main(){ float h = vP.y;
+      vec3 top = vec3(0.03,0.06,0.14), hor = vec3(0.10,0.16,0.27), bot = vec3(0.02,0.03,0.05);
+      vec3 c = h > 0.0 ? mix(hor, top, pow(h, 0.6)) : mix(hor, bot, pow(-h, 0.4));
+      gl_FragColor = vec4(c, 1.0); }`
+  });
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(80, 32, 16), skyMat); sky.renderOrder = -10; world.add(sky);
+  const floor = new THREE.Mesh(new THREE.CircleGeometry(30, 64), new THREE.MeshStandardMaterial({ color: 0x0b111c, roughness: 1 }));
+  floor.rotation.x = -Math.PI / 2; world.add(floor);
+  const grid = new THREE.GridHelper(40, 40, 0x1f2e46, 0x152033); grid.position.y = 0.002; world.add(grid);
+}
+const dotTex = (() => {
+  const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
+  const gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgba(255,255,255,1)'); gr.addColorStop(0.45, 'rgba(255,255,255,0.9)'); gr.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = gr; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c);
+})();
+function waterMaterial(base) {
+  return new THREE.ShaderMaterial({
+    uniforms: { uT: { value: 0 }, uCol: { value: new THREE.Color(base) } },
+    vertexShader: 'varying vec2 vU; void main(){ vU = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
+    fragmentShader: `uniform float uT; uniform vec3 uCol; varying vec2 vU;
+      void main(){ vec2 p = vU*6.0;
+        float w = sin(p.x*1.7+uT*0.9)*0.5 + sin(p.y*2.3-uT*1.1)*0.5 + sin((p.x+p.y)*3.1+uT*1.7)*0.35;
+        float r = length(vU);
+        vec3 c = uCol*(0.85+0.12*w);
+        gl_FragColor = vec4(c, 1.0); }`
+  });
+}
+
+/* ---------------------------------------------------------------
+   MODULE 1 SCENE: column over a patch of sea
+   --------------------------------------------------------------- */
+const VS1 = 0.22 / 1000;                       // m per m of height (16 km -> 3.5 m)
+const M1 = { group: new THREE.Group(), z: 0, w: 0, mode: 'rest', liftTo: 0, prof: null, puffs: [], maxZ: 0, lastPuffZ: 0, anvil: false, tagTimer: 0 };
+M1.group.position.set(0, 0, -2.6); world.add(M1.group);
+{
+  const G = M1.group;
+  M1.sea = new THREE.Mesh(new THREE.CircleGeometry(2.6, 96), waterMaterial(0x1e6aa6));
+  M1.sea.rotation.x = -Math.PI / 2; M1.sea.position.y = 0.006; G.add(M1.sea);
+  // height ruler
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 18 * 1000 * VS1, 8), new THREE.MeshBasicMaterial({ color: 0x8aa4c8 }));
+  pole.position.set(-0.75, 9 * 1000 * VS1, 0); G.add(pole);
+  for (let km = 2; km <= 18; km += 2) {
+    const t = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.006, 0.006), new THREE.MeshBasicMaterial({ color: 0x8aa4c8 }));
+    t.position.set(-0.75, km * 1000 * VS1, 0); G.add(t);
+    const l = makeLabel(km + ' km', { size: 0.08, center: [1, 0.5] }); l.position.set(-0.8, km * 1000 * VS1, 0); G.add(l);
+  }
+  // buoyancy strip
+  M1.stripData = new Uint8Array(4 * 256);
+  M1.stripTex = new THREE.DataTexture(M1.stripData, 1, 256, THREE.RGBAFormat);
+  M1.stripTex.magFilter = THREE.LinearFilter; M1.stripTex.colorSpace = THREE.SRGBColorSpace;
+  const strip = new THREE.Mesh(new THREE.PlaneGeometry(0.09, 18 * 1000 * VS1), new THREE.MeshBasicMaterial({ map: M1.stripTex, transparent: true, toneMapped: false }));
+  strip.position.set(0.6, 9 * 1000 * VS1, 0); G.add(strip);
+  const sl = makeLabel('Buoyancy of the parcel\nred: rises   blue: sinks', { size: 0.075, center: [0, 0.5] });
+  sl.position.set(0.68, 18.6 * 1000 * VS1, 0); G.add(sl);
+  // level rings and labels
+  M1.levels = {};
+  const lev = [['lcl', 0xffffff, 'Cloud base (LCL)'], ['lfc', 0xffd166, 'Free ascent starts (LFC)'], ['el', 0xff8c69, 'Cloud top (EL)']];
+  for (const [k, col, name] of lev) {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.006, 6, 64), new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.8 }));
+    ring.rotation.x = Math.PI / 2; G.add(ring);
+    const lab = makeLabel(name, { size: 0.075, center: [0, 0.5], color: '#' + col.toString(16).padStart(6, '0') }); G.add(lab);
+    M1.levels[k] = { ring, lab, name };
+  }
+  const trop = makeLabel('Stratosphere: very stable, clouds stop rising', { size: 0.075, center: [0, 0.5], color: '#b9a7ff' });
+  trop.position.set(0.68, 17.2 * 1000 * VS1, 0); G.add(trop);
+  // parcel
+  M1.parcel = new THREE.Mesh(new THREE.SphereGeometry(0.085, 24, 16), new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0x333333, roughness: 0.4 }));
+  G.add(M1.parcel);
+  M1.halo = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTex, color: 0xffffff, transparent: true, opacity: 0.35, depthWrite: false }));
+  M1.halo.scale.set(0.34, 0.34, 1); M1.parcel.add(M1.halo);
+  M1.tag = makeLabel('', { size: 0.07, center: [0.5, 0], fixedW: 1024 }); G.add(M1.tag);
+  // cloud puffs
+  M1.cloud = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1),
+    new THREE.MeshStandardMaterial({ color: 0xf2f5fb, roughness: 1, transparent: true, opacity: 0.6, depthWrite: false }), 520);
+  M1.cloud.count = 0; M1.cloud.frustumCulled = false; G.add(M1.cloud);
+  // evaporation sparkles
+  const NE = 260; M1.evN = NE;
+  M1.ev = new Float32Array(NE * 4);
+  const geo = new THREE.BufferGeometry(); geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NE * 3), 3));
+  M1.evPts = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.035, map: dotTex, color: 0xbfe6ff, transparent: true, opacity: 0.6, depthWrite: false }));
+  M1.evPts.frustumCulled = false; G.add(M1.evPts);
+  for (let i = 0; i < NE; i++) { const a = Math.random() * 6.283, r = Math.sqrt(Math.random()) * 2.3; M1.ev.set([Math.cos(a) * r, Math.random() * 0.6, Math.sin(a) * r, 0.2 + Math.random() * 0.3], i * 4); }
+}
+M1.recompute = function () {
+  M1.prof = TH.parcel(S.m1.SST, S.m1.RH, S.m1.moist);
+  const P = M1.prof;
+  for (let j = 0; j < 256; j++) {
+    const z = j / 255 * 18000; const b = TH.at(P.B, z) * 300 / g;   // in K
+    const a = clamp(Math.abs(b) / 6, 0, 1);
+    const c = new THREE.Color(); if (b >= 0) c.setRGB(1, 0.32 + 0.5 * (1 - a), 0.28 + 0.5 * (1 - a)); else c.setRGB(0.3 + 0.5 * (1 - a), 0.55 + 0.35 * (1 - a), 1);
+    M1.stripData.set([c.r * 255, c.g * 255, c.b * 255, 255], j * 4);
+  }
+  M1.stripTex.needsUpdate = true;
+  for (const k of ['lcl', 'lfc', 'el']) {
+    const L = M1.levels[k], z = P[k];
+    const vis = z !== null && (S.m1.moist || k !== 'lcl');
+    L.ring.visible = L.lab.visible = vis && z !== null;
+    if (vis) {
+      const y = z * VS1 + (k === 'lfc' && P.lcl !== null && Math.abs(P.lfc - P.lcl) < 400 ? 0.07 : 0);
+      L.ring.position.y = z * VS1; L.lab.position.set(0.68, y + (k === 'lcl' ? -0.06 : 0.05), 0);
+      L.lab.userData.set(L.name + '  ' + (z / 1000).toFixed(1) + ' km');
+    }
+  }
+  const evap = Math.max(0, TH.rsat(S.m1.SST + 273.15, 101300) - (P.r0 || 0));
+  M1.evPts.material.opacity = clamp(0.1 + evap / 0.012, 0.1, 0.9);
+  const sc = clamp((S.m1.SST - 20) / 12, 0, 1);
+  M1.sea.material.uniforms.uCol.value.setRGB(lerp(0.08, 0.06, sc), lerp(0.25, 0.48, sc), lerp(0.55, 0.62, sc), THREE.SRGBColorSpace);
+  plotDirty = true;
+};
+M1.reset = function () {
+  M1.z = 0; M1.w = 0; M1.mode = 'rest'; M1.maxZ = 0; M1.lastPuffZ = 0; M1.anvil = false; M1.puffs.length = 0; M1.cloud.count = 0;
+  M1.recompute();
+};
+M1.lift = function () {
+  const P = M1.prof;
+  M1.liftTo = !S.m1.moist ? 2000 : (P.lfc !== null ? P.lfc + 150 : 3000);
+  M1.mode = 'lift';
+};
+M1.addPuff = function (x, y, z, s, sy) { if (M1.puffs.length < 520) M1.puffs.push({ x, y, z, s, sy: sy || 1, cur: 0.02 }); };
+M1.update = function (dt, t) {
+  const P = M1.prof;
+  // evaporation sparkles
+  const pos = M1.evPts.geometry.attributes.position.array;
+  for (let i = 0; i < M1.evN; i++) {
+    const o = i * 4; M1.ev[o + 1] += M1.ev[o + 3] * dt * (S.paused ? 0 : 1);
+    if (M1.ev[o + 1] > 0.7) M1.ev[o + 1] = 0;
+    pos[i * 3] = M1.ev[o]; pos[i * 3 + 1] = M1.ev[o + 1]; pos[i * 3 + 2] = M1.ev[o + 2];
+  }
+  M1.evPts.geometry.attributes.position.needsUpdate = true;
+  M1.sea.material.uniforms.uT.value = t;
+  if (!S.paused) {
+    let simDt = Math.min(dt, 0.05) * 90 * S.speed;
+    const n = Math.ceil(simDt / 2); const h = simDt / n;
+    for (let k = 0; k < n; k++) {
+      if (M1.mode === 'lift') {
+        M1.w = 4; M1.z += M1.w * h;
+        if (M1.z >= M1.liftTo) { M1.mode = 'free'; }
+      } else if (M1.mode === 'free') {
+        const B = TH.at(P.B, M1.z);
+        M1.w += (B - 2.2e-4 * Math.abs(M1.w) * M1.w) * h;
+        M1.z += M1.w * h;
+        if (M1.z <= 0) { M1.z = 0; M1.w = -0.3 * M1.w; if (Math.abs(M1.w) < 0.5) { M1.w = 0; M1.mode = 'rest'; } }
+        if (M1.z > 19500) { M1.z = 19500; M1.w = 0; }
+      }
+    }
+    // clouds
+    if (S.m1.moist && P.lcl !== null && M1.z > P.lcl && M1.w > 0 && M1.z > M1.lastPuffZ + 220) {
+      M1.lastPuffZ = M1.z;
+      const spread = 0.06 + 0.16 * clamp((M1.z - P.lcl) / 8000, 0, 1);
+      for (let k = 0; k < 3; k++) {
+        const a = Math.random() * 6.283, r = Math.random() * spread;
+        M1.addPuff(Math.cos(a) * r, M1.z * VS1 + (Math.random() - 0.5) * 0.08, Math.sin(a) * r, 0.07 + Math.random() * 0.08 + spread * 0.35);
+      }
+    }
+    if (S.m1.moist && P.el !== null && !M1.anvil && M1.z > P.el - 600 && M1.w < 3 && M1.maxZ > P.el - 300) {
+      M1.anvil = true;
+      for (let k = 0; k < 70; k++) {
+        const a = Math.random() * 6.283, r = 0.2 + Math.sqrt(Math.random()) * 1.4;
+        M1.addPuff(Math.cos(a) * r, (P.el + (Math.random() - 0.3) * 900) * VS1, Math.sin(a) * r, 0.14 + Math.random() * 0.14, 0.45);
+      }
+    }
+    M1.maxZ = Math.max(M1.maxZ, M1.z);
+  }
+  // draw puffs (grow in)
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), v = new THREE.Vector3(), sc = new THREE.Vector3();
+  for (let i = 0; i < M1.puffs.length; i++) {
+    const p = M1.puffs[i]; p.cur += (p.s - p.cur) * Math.min(1, dt * 2);
+    v.set(p.x, p.y, p.z); sc.set(p.cur, p.cur * p.sy, p.cur); m.compose(v, q, sc); M1.cloud.setMatrixAt(i, m);
+  }
+  M1.cloud.count = M1.puffs.length; M1.cloud.instanceMatrix.needsUpdate = true;
+  // parcel
+  M1.parcel.position.set(0, M1.z * VS1 + 0.085, 0);
+  const Tp = TH.at(P.Tp, M1.z), Te = TH.at(TH.Te, M1.z), dT = Tp - Te;
+  const col = new THREE.Color(); if (dT >= 0) col.setRGB(1, clamp(0.85 - dT / 8, 0.2, 0.85), clamp(0.8 - dT / 6, 0.15, 0.8)); else col.setRGB(clamp(0.8 + dT / 8, 0.25, 0.8), clamp(0.88 + dT / 16, 0.5, 0.88), 1);
+  M1.parcel.material.color.copy(col); M1.parcel.material.emissive.copy(col).multiplyScalar(0.35); M1.halo.material.color.copy(col);
+  M1.tagTimer -= dt;
+  if (M1.tagTimer <= 0) {
+    M1.tagTimer = 0.15;
+    const sat = S.m1.moist && P.lcl !== null && M1.z >= P.lcl;
+    const verdict = M1.z < 5 && M1.mode === 'rest' ? 'resting on the sea' : (dT > 0.05 ? 'warmer: rises' : (dT < -0.05 ? 'colder: sinks' : 'neutral'));
+    M1.tag.userData.set(`Parcel ${(Tp - 273.15).toFixed(1)}°C   Surroundings ${(Te - 273.15).toFixed(1)}°C\n${dT >= 0 ? '+' : ''}${dT.toFixed(1)}°C, ${verdict}${sat ? ' · cloud' : ''}`,
+      dT >= 0 ? '#ffd2c8' : '#cfe0ff');
+  }
+  M1.tag.position.set(0, M1.z * VS1 + 0.2, 0.75);
+};
+
+/* ---------------------------------------------------------------
+   TABLE (shared by modules 2 and 3)
+   --------------------------------------------------------------- */
+const TABLE_Y = 0.78, TABLE_Z = -1.45, RD = 1.1;
+const table = new THREE.Group(); table.position.set(0, 0, TABLE_Z); world.add(table);
+const pedestal = new THREE.Mesh(new THREE.CylinderGeometry(RD + 0.03, RD * 0.7, TABLE_Y - 0.01, 64, 1),
+  new THREE.MeshStandardMaterial({ color: 0x1b2638, roughness: 0.8, metalness: 0.1 }));
+pedestal.position.y = (TABLE_Y - 0.01) / 2; table.add(pedestal);
+const stormRoot = new THREE.Group(); stormRoot.position.y = TABLE_Y; table.add(stormRoot);
+const disc = new THREE.Mesh(new THREE.CircleGeometry(RD, 128), waterMaterial(0x14548a));
+disc.rotation.x = -Math.PI / 2; disc.position.y = 0.001; stormRoot.add(disc);
+const scaleLabel = makeLabel('', { size: 0.045, center: [0.5, 0] }); scaleLabel.position.set(0, 0.03, RD + 0.02); table.add(scaleLabel);
+function applyView() {
+  const inside = S.view === 'inside' && S.mod !== 1;
+  stormRoot.scale.setScalar(inside ? 5 : 1);
+  stormRoot.position.y = inside ? 0.01 : TABLE_Y;
+  pedestal.visible = !inside; scaleLabel.visible = !inside;
+  scaleLabel.position.y = TABLE_Y + 0.02;
+}
+
+/* ---------------------------------------------------------------
+   MODULE 2 SCENE: converging ring
+   --------------------------------------------------------------- */
+const M2 = { group: new THREE.Group(), N: 72, r: 500e3, th: 0, pulling: false, rmin: 30e3, HS: RD / 800e3, trailT: 0, TL: 70 };
+stormRoot.add(M2.group);
+{
+  const G = M2.group;
+  const lm = new THREE.LineBasicMaterial({ color: 0x5f86b8, transparent: true, opacity: 0.45 });
+  for (let rk = 100; rk <= 800; rk += 100) {
+    const pts = []; for (let i = 0; i <= 96; i++) { const a = i / 96 * 6.2832; pts.push(new THREE.Vector3(Math.cos(a) * rk * 1e3 * M2.HS, 0.002, Math.sin(a) * rk * 1e3 * M2.HS)); }
+    G.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), lm));
+  }
+  for (let k = 0; k < 12; k++) {
+    const a = k / 12 * 6.2832; G.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0.002, 0), new THREE.Vector3(Math.cos(a) * RD, 0.002, Math.sin(a) * RD)]), lm));
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(M2.N * 3), 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(M2.N * 3), 3));
+  M2.pts = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.05, map: dotTex, vertexColors: true, transparent: true, depthWrite: false }));
+  M2.pts.frustumCulled = false; G.add(M2.pts);
+  M2.loop = new THREE.LineLoop(new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(M2.N * 3), 3)),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35 }));
+  M2.loop.frustumCulled = false; G.add(M2.loop);
+  M2.arrows = [];
+  for (let k = 0; k < 12; k++) { const a = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 0.1, 0xffe07a, 0.03, 0.018); G.add(a); M2.arrows.push(a); }
+  M2.NT = 8;
+  M2.trail = new Float32Array(M2.NT * M2.TL * 3); M2.tCount = 0; M2.tHead = 0;
+  const tg = new THREE.BufferGeometry();
+  tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(M2.NT * (M2.TL - 1) * 2 * 3), 3));
+  tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(M2.NT * (M2.TL - 1) * 2 * 3), 3));
+  M2.trailLines = new THREE.LineSegments(tg, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  M2.trailLines.frustumCulled = false; G.add(M2.trailLines);
+  M2.vLabel = makeLabel('', { size: 0.05, center: [0.5, 0], fixedW: 640 }); G.add(M2.vLabel);
+}
+// globe (attached to the table, not scaled with the storm)
+const globe = new THREE.Group(); globe.position.set(-0.95, TABLE_Y + 0.42, -0.55); table.add(globe);
+{
+  const c = document.createElement('canvas'); c.width = 512; c.height = 256; const x = c.getContext('2d');
+  x.fillStyle = '#1d4f86'; x.fillRect(0, 0, 512, 256);
+  const yl = lat => (90 - lat) / 180 * 256;
+  x.fillStyle = 'rgba(255,170,80,0.45)'; x.fillRect(0, yl(30), 512, yl(5) - yl(30)); x.fillRect(0, yl(-5), 512, yl(-30) - yl(-5));
+  x.strokeStyle = 'rgba(255,255,255,0.35)'; x.lineWidth = 1;
+  for (let l = -75; l <= 75; l += 15) { x.beginPath(); x.moveTo(0, yl(l)); x.lineTo(512, yl(l)); x.stroke(); }
+  for (let m = 0; m < 512; m += 32) { x.beginPath(); x.moveTo(m, 0); x.lineTo(m, 256); x.stroke(); }
+  x.strokeStyle = '#ffffff'; x.lineWidth = 3; x.beginPath(); x.moveTo(0, yl(0)); x.lineTo(512, yl(0)); x.stroke();
+  globe.userData.sphere = new THREE.Mesh(new THREE.SphereGeometry(0.13, 48, 24), new THREE.MeshStandardMaterial({ map: canvasTex(c), roughness: 0.7 }));
+  globe.add(globe.userData.sphere);
+  const axis = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, -0.2, 0), 0.42, 0xffffff, 0.04, 0.025); globe.add(axis);
+  const marker = new THREE.Mesh(new THREE.SphereGeometry(0.012, 12, 8), new THREE.MeshBasicMaterial({ color: 0xff4a4a }));
+  globe.userData.marker = marker; globe.userData.sphere.add(marker);
+  globe.userData.fArrow = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 0.1, 0xffe07a, 0.025, 0.016);
+  globe.add(globe.userData.fArrow);
+  const lab = makeLabel("Earth's spin", { size: 0.035, center: [0.5, 0] }); lab.position.set(0, 0.24, 0); globe.add(lab);
+  globe.userData.lab = makeLabel('', { size: 0.035, center: [0.5, 1] }); globe.userData.lab.position.set(0, -0.2, 0); globe.add(globe.userData.lab);
+}
+M2.reset = function () { M2.r = S.m2.R0 * 1e3; M2.th = 0; M2.pulling = false; M2.tCount = 0; M2.tHead = 0; plotDirty = true; };
+M2.v = function () { const R0 = S.m2.R0 * 1e3; return fCor() * (R0 * R0 - M2.r * M2.r) / (2 * M2.r); };
+M2.update = function (dt, t) {
+  const sp = S.paused ? 0 : S.speed;
+  if (M2.pulling && M2.r > M2.rmin) { M2.r = Math.max(M2.rmin, M2.r * Math.exp(-dt * sp / 3.2)); if (M2.r <= M2.rmin) M2.pulling = false; }
+  const v = M2.v();
+  M2.th += v / M2.r * 600 * sp * dt;
+  const pa = M2.pts.geometry.attributes.position.array, ca = M2.pts.geometry.attributes.color.array, la = M2.loop.geometry.attributes.position.array;
+  const col = new THREE.Color(); speedColor(Math.abs(v), 160, col);
+  const R = M2.r * M2.HS;
+  for (let i = 0; i < M2.N; i++) {
+    const a = M2.th + i / M2.N * 6.2832;
+    const X = Math.cos(a) * R, Z = -Math.sin(a) * R;
+    pa[i * 3] = X; pa[i * 3 + 1] = 0.015; pa[i * 3 + 2] = Z; la[i * 3] = X; la[i * 3 + 1] = 0.015; la[i * 3 + 2] = Z;
+    ca[i * 3] = col.r; ca[i * 3 + 1] = col.g; ca[i * 3 + 2] = col.b;
+  }
+  M2.pts.geometry.attributes.position.needsUpdate = M2.pts.geometry.attributes.color.needsUpdate = true; M2.loop.geometry.attributes.position.needsUpdate = true;
+  for (let k = 0; k < 12; k++) {
+    const a = M2.th + k / 12 * 6.2832, A = M2.arrows[k];
+    const len = clamp(Math.abs(v) / 160 * 0.3, 0, 0.3);
+    A.visible = len > 0.012;
+    if (A.visible) {
+      A.position.set(Math.cos(a) * R, 0.02, -Math.sin(a) * R);
+      const s = Math.sign(v); A.setDirection(new THREE.Vector3(-Math.sin(a) * s, 0, -Math.cos(a) * s));
+      A.setLength(len, Math.min(0.03, len * 0.5), Math.min(0.018, len * 0.3));
+    }
+  }
+  // trails
+  M2.trailT -= dt;
+  if (M2.trailT <= 0 && sp > 0) {
+    M2.trailT = 0.06;
+    for (let k = 0; k < M2.NT; k++) { const i = k * M2.N / M2.NT; M2.trail.set([pa[i * 3], 0.016, pa[i * 3 + 2]], (k * M2.TL + M2.tHead) * 3); }
+    M2.tHead = (M2.tHead + 1) % M2.TL; M2.tCount = Math.min(M2.TL, M2.tCount + 1);
+  }
+  const tp = M2.trailLines.geometry.attributes.position.array, tc = M2.trailLines.geometry.attributes.color.array;
+  let o = 0;
+  for (let k = 0; k < M2.NT; k++) for (let j = 0; j < M2.TL - 1; j++) {
+    const ok = j < M2.tCount - 1;
+    const i0 = (M2.tHead - 1 - j + 2 * M2.TL) % M2.TL, i1 = (M2.tHead - 2 - j + 2 * M2.TL) % M2.TL;
+    const b = ok ? 0.8 * (1 - j / (M2.TL - 1)) : 0;
+    for (const ii of [i0, i1]) { const s = (k * M2.TL + ii) * 3; tp[o] = M2.trail[s]; tp[o + 1] = M2.trail[s + 1]; tp[o + 2] = M2.trail[s + 2]; tc[o] = b; tc[o + 1] = b; tc[o + 2] = b; o += 3; }
+  }
+  M2.trailLines.geometry.attributes.position.needsUpdate = M2.trailLines.geometry.attributes.color.needsUpdate = true;
+  M2.vLabel.position.set(0, 0.05, -R - 0.04);
+  M2.vLabel.userData.set(`${Math.abs(v).toFixed(0)} m/s at r = ${(M2.r / 1e3).toFixed(0)} km`);
+  // globe
+  globe.userData.sphere.rotation.y += dt * 0.6;
+  const la2 = S.lat * (S.hemi === 'S' ? -1 : 1) * Math.PI / 180;
+  globe.userData.marker.position.set(Math.cos(la2) * 0.13, Math.sin(la2) * 0.13, 0);
+  const wp = new THREE.Vector3(); globe.userData.marker.getWorldPosition(wp); globe.worldToLocal(wp);
+  const n = wp.clone().normalize();
+  const fa = globe.userData.fArrow; fa.position.copy(wp);
+  const fl = 0.02 + 0.12 * Math.abs(Math.sin(la2));
+  fa.setDirection(Math.sin(la2) >= 0 ? n : n.clone().negate()); fa.setLength(fl, 0.02, 0.014);
+};
+
+/* ---------------------------------------------------------------
+   MODULE 3 SCENE: boundary-layer inflow in a mature cyclone
+   --------------------------------------------------------------- */
+const M3 = { group: new THREE.Group(), HS: RD / 550e3, VS: 0.045 / 1000, NBL: 260, NAL: 44, TL: 14, trailT: 0, rOut: 540e3 };
+M3.N = M3.NBL + M3.NAL; stormRoot.add(M3.group);
+{
+  const G = M3.group, N = M3.N;
+  // isobars
+  M3.isobars = new THREE.Group(); G.add(M3.isobars);
+  const im = new THREE.LineBasicMaterial({ color: 0x9cc6ff, transparent: true, opacity: 0.55 });
+  for (let P = 965; P <= 1005; P += 5) {
+    const r = VX.rOfP(P) * M3.HS; if (r > RD) continue;
+    const pts = []; for (let i = 0; i <= 128; i++) { const a = i / 128 * 6.2832; pts.push(new THREE.Vector3(Math.cos(a) * r, 0.003, Math.sin(a) * r)); }
+    M3.isobars.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), im));
+    if (P >= 990) { const l = makeLabel(P + ' hPa', { size: 0.028, bg: null, color: '#bcd8ff' }); l.position.set(r * 0.707, 0.01, r * 0.707); M3.isobars.add(l); }
+  }
+  // boundary layer slab, eyewall shell
+  M3.slab = new THREE.Mesh(new THREE.CylinderGeometry(RD, RD, VX.h * M3.VS, 96, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0x7fb8ff, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }));
+  M3.slab.position.y = VX.h * M3.VS / 2; G.add(M3.slab);
+  const slabLab = makeLabel('Boundary layer (lowest 1 km)', { size: 0.03, center: [0, 0.5] }); slabLab.position.set(RD + 0.02, VX.h * M3.VS / 2, 0); G.add(slabLab);
+  const eg = new THREE.CylinderGeometry(2.3 * VX.Rm * M3.HS, 1.15 * VX.Rm * M3.HS, 13e3 * M3.VS, 64, 8, true);
+  M3.eyewall = new THREE.Mesh(eg, new THREE.MeshStandardMaterial({ color: 0xffffff, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false, roughness: 1 }));
+  M3.eyewall.position.y = (1e3 + 6.5e3) * M3.VS; G.add(M3.eyewall);
+  // height ruler
+  const rx = -RD - 0.06;
+  const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.004, 0.004, 16e3 * M3.VS, 6), new THREE.MeshBasicMaterial({ color: 0x8aa4c8 }));
+  pole.position.set(rx, 8e3 * M3.VS, 0); G.add(pole);
+  for (const km of [5, 10, 15]) { const l = makeLabel(km + ' km', { size: 0.03, center: [1, 0.5] }); l.position.set(rx - 0.01, km * 1e3 * M3.VS, 0); G.add(l); }
+  // parcels
+  M3.x = new Float32Array(N); M3.y = new Float32Array(N); M3.z = new Float32Array(N); M3.u = new Float32Array(N); M3.v = new Float32Array(N);
+  M3.ph = new Int8Array(N); M3.M = new Float32Array(N); M3.r0 = new Float32Array(N); M3.th = new Float32Array(N); M3.zTop = new Float32Array(N);
+  M3.alpha = new Float32Array(N); M3.dying = new Uint8Array(N); M3.rUp = new Float32Array(N); M3.rc = new Float32Array(N);
+  M3.trail = new Float32Array(N * M3.TL * 3); M3.tCount = new Uint8Array(N); M3.tHead = 0;
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+  M3.pts = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.022, map: dotTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  M3.pts.frustumCulled = false; G.add(M3.pts);
+  const tg = new THREE.BufferGeometry(), NV = N * (M3.TL - 1) * 2 * 3;
+  tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(NV), 3));
+  tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(NV), 3));
+  M3.trailLines = new THREE.LineSegments(tg, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  M3.trailLines.frustumCulled = false; G.add(M3.trailLines);
+  // tracked parcel and forces
+  M3.hl = new THREE.Mesh(new THREE.SphereGeometry(0.014, 16, 10), new THREE.MeshBasicMaterial({ color: 0xffe04a })); G.add(M3.hl);
+  M3.hlHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTex, color: 0xffe04a, transparent: true, opacity: 0.5, depthWrite: false }));
+  M3.hlHalo.scale.set(0.06, 0.06, 1); M3.hl.add(M3.hlHalo);
+  M3.arrows = {};
+  const AC = { vel: 0xffffff, pgf: 0x4aa3ff, cor: 0x6be36b, cen: 0xffb347, fric: 0xff5a5a };
+  for (const k in AC) { const a = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 0.1, AC[k], 0.025, 0.016); a.line.material.linewidth = 2; G.add(a); M3.arrows[k] = a; }
+  M3.AC = AC;
+  M3.stats = { vt: new Float32Array(25).fill(NaN), ur: new Float32Array(25).fill(NaN) };
+}
+M3.spawn = function (i, initial) {
+  const f = fCor();
+  M3.alpha[i] = initial ? 1 : 0; M3.dying[i] = 0; M3.tCount[i] = 0;
+  if (i >= M3.NBL) {                                // mid-level balanced parcel
+    const r = (70 + Math.random() * 420) * 1e3, a = Math.random() * 6.2832, vg = VX.vg(r);
+    M3.ph[i] = 3; M3.z[i] = 5000;
+    M3.x[i] = r * Math.cos(a); M3.y[i] = r * Math.sin(a); M3.u[i] = -vg * Math.sin(a); M3.v[i] = vg * Math.cos(a);
+    return;
+  }
+  let r = initial ? (60 + Math.random() * 420) * 1e3 : (330 + Math.random() * 170) * 1e3;
+  if (i === 0) r = 320e3;
+  const a = Math.random() * 6.2832, vg = VX.vg(r);
+  let vt = vg, ur = 0;
+  if (S.m3.friction) { vt = 0.88 * vg; ur = -0.32 * Math.abs(vg); }
+  M3.ph[i] = 0; M3.z[i] = 450 + Math.random() * 300;
+  M3.x[i] = r * Math.cos(a); M3.y[i] = r * Math.sin(a);
+  M3.u[i] = ur * Math.cos(a) - vt * Math.sin(a); M3.v[i] = ur * Math.sin(a) + vt * Math.cos(a);
+  M3.rUp[i] = VX.Rm * (1.1 + Math.random() * 0.35);
+  void f;
+};
+M3.reset = function () { for (let i = 0; i < M3.N; i++) M3.spawn(i, true); M3.stats.vt.fill(NaN); M3.stats.ur.fill(NaN); plotDirty = true; };
+M3.accel = function (x, y, u, v, fric, out) {
+  const r = Math.hypot(x, y), P = VX.pgf(r), s = Math.hypot(u, v), f = fCor();
+  const k = fric ? VX.Cd0 * S.m3.drag * s / VX.h : 0;
+  out[0] = f * v - P * x / r - k * u; out[1] = -f * u - P * y / r - k * v;
+};
+M3.step = function (i, dt) {
+  const ph = M3.ph[i], f = fCor();
+  if (ph === 0 || ph === 3) {                       // dynamics (RK4)
+    const fric = ph === 0 && S.m3.friction;
+    const a = [0, 0], X = M3.x[i], Y = M3.y[i], U = M3.u[i], V = M3.v[i];
+    M3.accel(X, Y, U, V, fric, a); const k1 = [U, V, a[0], a[1]];
+    M3.accel(X + dt / 2 * k1[0], Y + dt / 2 * k1[1], U + dt / 2 * k1[2], V + dt / 2 * k1[3], fric, a); const k2 = [U + dt / 2 * k1[2], V + dt / 2 * k1[3], a[0], a[1]];
+    M3.accel(X + dt / 2 * k2[0], Y + dt / 2 * k2[1], U + dt / 2 * k2[2], V + dt / 2 * k2[3], fric, a); const k3 = [U + dt / 2 * k2[2], V + dt / 2 * k2[3], a[0], a[1]];
+    M3.accel(X + dt * k3[0], Y + dt * k3[1], U + dt * k3[2], V + dt * k3[3], fric, a); const k4 = [U + dt * k3[2], V + dt * k3[3], a[0], a[1]];
+    M3.x[i] = X + dt / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+    M3.y[i] = Y + dt / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    M3.u[i] = U + dt / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]);
+    M3.v[i] = V + dt / 6 * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3]);
+    const r = Math.hypot(M3.x[i], M3.y[i]);
+    if (ph === 0 && r < M3.rUp[i]) {
+      if (S.m3.circuit) {
+        const vt = (-M3.u[i] * M3.y[i] + M3.v[i] * M3.x[i]) / r;
+        M3.ph[i] = 1; M3.M[i] = r * vt + f * r * r / 2; M3.r0[i] = r; M3.th[i] = Math.atan2(M3.y[i], M3.x[i]);
+        M3.zTop[i] = 13000 + Math.random() * 1800;
+      } else if (!M3.dying[i]) M3.dying[i] = 1;
+    }
+    if (r > 560e3 && !M3.dying[i]) M3.dying[i] = 1;
+  } else if (ph === 1) {                            // eyewall ascent (kinematic), M conserved
+    M3.z[i] += 4.5 * dt;
+    const zf = clamp((M3.z[i] - 700) / (M3.zTop[i] - 700), 0, 1);
+    const r = M3.r0[i] * (1 + 1.0 * zf * zf);
+    const vt = (M3.M[i] - f * r * r / 2) / r;
+    M3.th[i] += vt / r * dt;
+    M3.x[i] = r * Math.cos(M3.th[i]); M3.y[i] = r * Math.sin(M3.th[i]);
+    if (M3.z[i] >= M3.zTop[i]) { M3.ph[i] = 2; M3.rc[i] = r; }
+  } else if (ph === 2) {                            // outflow (kinematic), M conserved
+    let r = Math.hypot(M3.x[i], M3.y[i]);
+    r += 11 * Math.sqrt(M3.rc[i] / r + 0.25) * dt;
+    const vt = (M3.M[i] - f * r * r / 2) / r;
+    M3.th[i] += vt / r * dt;
+    M3.x[i] = r * Math.cos(M3.th[i]); M3.y[i] = r * Math.sin(M3.th[i]);
+    M3.z[i] -= 0.02 * dt;
+    if (r > M3.rOut && !M3.dying[i]) M3.dying[i] = 1;
+  }
+};
+M3.update = function (dt, t) {
+  const N = M3.N, sp = S.paused ? 0 : S.speed;
+  const simDt = Math.min(dt, 0.05) * 3600 * sp;
+  if (simDt > 0) {
+    const n = Math.ceil(simDt / 60), h = simDt / n;
+    for (let i = 0; i < N; i++) {
+      for (let k = 0; k < n; k++) M3.step(i, h);
+      if (M3.dying[i]) { M3.alpha[i] -= dt * 2.5; if (M3.alpha[i] <= 0) M3.spawn(i, false); }
+      else if (M3.alpha[i] < 1) M3.alpha[i] = Math.min(1, M3.alpha[i] + dt * 2.5);
+    }
+  }
+  // drawing
+  const pa = M3.pts.geometry.attributes.position.array, ca = M3.pts.geometry.attributes.color.array;
+  const col = new THREE.Color(); const HS = M3.HS, VS = M3.VS;
+  const sumV = new Float32Array(25), sumU = new Float32Array(25), cnt = new Float32Array(25);
+  for (let i = 0; i < N; i++) {
+    const X = M3.x[i] * HS, Y = M3.z[i] * VS + 0.004, Z = -M3.y[i] * HS;
+    pa[i * 3] = X; pa[i * 3 + 1] = Y; pa[i * 3 + 2] = Z;
+    const ph = M3.ph[i], r = Math.hypot(M3.x[i], M3.y[i]);
+    if (ph === 0 || ph === 3) {
+      speedColor(Math.hypot(M3.u[i], M3.v[i]), 55, col);
+      if (ph === 3) col.multiplyScalar(0.75);
+      if (ph === 0 && sp > 0) {
+        const b = Math.floor(r / 20e3);
+        if (b < 25) { sumV[b] += Math.abs((-M3.u[i] * M3.y[i] + M3.v[i] * M3.x[i]) / r); sumU[b] += -(M3.u[i] * M3.x[i] + M3.v[i] * M3.y[i]) / r; cnt[b]++; }
+      }
+    } else if (ph === 1) col.setRGB(0.95, 0.97, 1);
+    else col.setRGB(0.75, 0.62, 1).multiplyScalar(clamp(1.3 - r / M3.rOut, 0.3, 1));
+    const a = M3.alpha[i];
+    ca[i * 3] = col.r * a; ca[i * 3 + 1] = col.g * a; ca[i * 3 + 2] = col.b * a;
+  }
+  if (sp > 0) for (let b = 0; b < 25; b++) if (cnt[b] > 0) {
+    const vt = sumV[b] / cnt[b], ur = sumU[b] / cnt[b];
+    M3.stats.vt[b] = isNaN(M3.stats.vt[b]) ? vt : M3.stats.vt[b] * 0.97 + vt * 0.03;
+    M3.stats.ur[b] = isNaN(M3.stats.ur[b]) ? ur : M3.stats.ur[b] * 0.97 + ur * 0.03;
+  }
+  M3.pts.geometry.attributes.position.needsUpdate = M3.pts.geometry.attributes.color.needsUpdate = true;
+  // trails
+  M3.trailT -= dt;
+  if (M3.trailT <= 0 && sp > 0) {
+    M3.trailT = 0.09;
+    for (let i = 0; i < N; i++) { M3.trail.set([pa[i * 3], pa[i * 3 + 1], pa[i * 3 + 2]], (i * M3.TL + M3.tHead) * 3); M3.tCount[i] = Math.min(M3.TL, M3.tCount[i] + 1); }
+    M3.tHead = (M3.tHead + 1) % M3.TL;
+  }
+  const tp = M3.trailLines.geometry.attributes.position.array, tc = M3.trailLines.geometry.attributes.color.array;
+  let o = 0; const TL = M3.TL;
+  for (let i = 0; i < N; i++) {
+    const cr = ca[i * 3], cg = ca[i * 3 + 1], cb = ca[i * 3 + 2];
+    for (let j = 0; j < TL - 1; j++) {
+      const ok = j < M3.tCount[i] - 1, b = ok ? 0.55 * (1 - j / (TL - 1)) : 0;
+      const i0 = (M3.tHead - 1 - j + 2 * TL) % TL, i1 = (M3.tHead - 2 - j + 2 * TL) % TL;
+      let s = (i * TL + i0) * 3; tp[o] = M3.trail[s]; tp[o + 1] = M3.trail[s + 1]; tp[o + 2] = M3.trail[s + 2]; tc[o] = cr * b; tc[o + 1] = cg * b; tc[o + 2] = cb * b; o += 3;
+      s = (i * TL + i1) * 3; tp[o] = M3.trail[s]; tp[o + 1] = M3.trail[s + 1]; tp[o + 2] = M3.trail[s + 2]; tc[o] = cr * b; tc[o + 1] = cg * b; tc[o + 2] = cb * b; o += 3;
+    }
+  }
+  M3.trailLines.geometry.attributes.position.needsUpdate = M3.trailLines.geometry.attributes.color.needsUpdate = true;
+  // tracked parcel 0 and its forces
+  M3.hl.position.set(pa[0], pa[1] + 0.004, pa[2]);
+  M3.hl.visible = M3.alpha[0] > 0.2;
+  const showF = S.m3.forces && (M3.ph[0] === 0 || M3.ph[0] === 3) && M3.alpha[0] > 0.5;
+  for (const k in M3.arrows) M3.arrows[k].visible = showF;
+  if (showF) {
+    const x = M3.x[0], y = M3.y[0], u = M3.u[0], v = M3.v[0], r = Math.hypot(x, y), f = fCor();
+    const vt = (-u * y + v * x) / r, s = Math.hypot(u, v);
+    const P = VX.pgf(r), k = M3.ph[0] === 0 && S.m3.friction ? VX.Cd0 * S.m3.drag * s / VX.h : 0;
+    const F = {
+      pgf: [-P * x / r, -P * y / r],
+      cor: [f * v, -f * u],
+      cen: [vt * vt / r * x / r, vt * vt / r * y / r],
+      fric: [-k * u, -k * v]
+    };
+    const sc = 0.2 / P;
+    const base = new THREE.Vector3(pa[0], pa[1] + 0.006, pa[2]);
+    for (const key in F) {
+      const A = M3.arrows[key], fx = F[key][0], fy = F[key][1], m = Math.hypot(fx, fy) * sc;
+      A.visible = m > 0.008; if (!A.visible) continue;
+      A.position.copy(base); A.setDirection(new THREE.Vector3(fx, 0, -fy).normalize());
+      A.setLength(Math.min(m, 0.45), Math.min(0.035, m * 0.4), Math.min(0.022, m * 0.25));
+    }
+    const A = M3.arrows.vel; A.position.copy(base); A.setDirection(new THREE.Vector3(u, 0, -v).normalize()); A.setLength(0.14, 0.03, 0.018);
+  }
+  disc.material.uniforms.uT.value = t;
+};
+
+/* =====================================================================
+   PANELS (canvas UI drawn on planes)
+   ===================================================================== */
+const panels = [];
+const C = { bg: 'rgba(11,19,34,0.94)', border: '#35507a', title: '#17304f', text: '#e8f0ff', dim: '#9fb3cf', acc: '#5ec8ff', tryc: '#ffd166', btn: '#203a5e', btnOn: '#2f7fd6', hover: '#2b4f7f' };
+class Panel {
+  constructor(o) {
+    this.name = o.name; this.title = o.title; this.wM = o.w; this.hM = o.h;
+    this.W = Math.round(o.w * o.ppm); this.H = Math.round(o.h * o.ppm);
+    this.k = this.W / 900; this.DW = 900; this.DH = this.H / this.k;
+    this.canvas = document.createElement('canvas'); this.canvas.width = this.W; this.canvas.height = this.H;
+    this.ctx = this.canvas.getContext('2d'); this.tex = canvasTex(this.canvas);
+    this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(o.w, o.h), new THREE.MeshBasicMaterial({ map: this.tex, transparent: true, toneMapped: false }));
+    this.el = document.createElement('a-entity'); this.el.classList.add('ui'); sceneEl.appendChild(this.el);
+    this.el.setObject3D('mesh', this.mesh);
+    this.obj = this.el.object3D; this.home = o.pos; this.place();
+    this.widgets = []; this.build = o.build; this.dirty = true; this.hover = null; this.titleH = 66;
+    panels.push(this);
+  }
+  place() { this.obj.position.set(...this.home); this.faceViewer(); }
+  faceViewer() { const c = new THREE.Vector3(); camEl.object3D.getWorldPosition(c); this.obj.lookAt(c); }
+  redraw() {
+    const ctx = this.ctx, k = this.k;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, this.W, this.H); ctx.setTransform(k, 0, 0, k, 0, 0);
+    ctx.fillStyle = C.bg; ctx.strokeStyle = C.border; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.roundRect(2, 2, this.DW - 4, this.DH - 4, 22); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = this.hover === 'title' ? '#21416a' : C.title; ctx.beginPath(); ctx.roundRect(2, 2, this.DW - 4, this.titleH, [22, 22, 0, 0]); ctx.fill();
+    ctx.fillStyle = C.text; ctx.font = '600 30px system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.fillText(this.title, 26, this.titleH / 2 + 2);
+    ctx.fillStyle = C.dim; for (let i = 0; i < 3; i++) for (let j = 0; j < 2; j++) { ctx.beginPath(); ctx.arc(this.DW - 60 + i * 14, this.titleH / 2 - 7 + j * 14, 3.5, 0, 7); ctx.fill(); }
+    this.widgets = this.build(this);
+    for (const w of this.widgets) drawWidget(ctx, w, this.hover === w.id);
+    this.tex.needsUpdate = true; this.dirty = false;
+  }
+  hitWidget(px, py) {
+    if (py < this.titleH) return { id: 'title' };
+    for (const w of this.widgets) if (w.click || w.set) { const pad = w.type === 'slider' ? 18 : 0; if (px >= w.x && px <= w.x + w.w && py >= w.y - pad && py <= w.y + w.h + pad) return w; }
+    return null;
+  }
+  uvToPx(uv) { return [uv.x * this.DW, (1 - uv.y) * this.DH]; }
+}
+function drawWidget(ctx, w, hov) {
+  ctx.textBaseline = 'middle';
+  if (w.type === 'text') {
+    ctx.font = `${w.weight || 400} ${w.size || 28}px system-ui, sans-serif`; ctx.fillStyle = w.color || C.text;
+    const lines = wrapText(ctx, w.text, w.w); const lh = (w.size || 28) * 1.3;
+    lines.forEach((l, i) => ctx.fillText(l, w.x, w.y + lh * (i + 0.5)));
+  } else if (w.type === 'button') {
+    ctx.fillStyle = w.on ? C.btnOn : (hov ? C.hover : C.btn); if (w.disabled) ctx.fillStyle = '#1a2436';
+    ctx.beginPath(); ctx.roundRect(w.x, w.y, w.w, w.h, 12); ctx.fill();
+    ctx.strokeStyle = w.on ? '#8fd3ff' : '#3c5d8c'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = w.disabled ? '#5d6b80' : C.text; ctx.font = `600 ${w.fs || 27}px system-ui, sans-serif`; ctx.textAlign = 'center';
+    ctx.fillText(w.label, w.x + w.w / 2, w.y + w.h / 2 + 1); ctx.textAlign = 'left';
+  } else if (w.type === 'slider') {
+    ctx.font = '500 26px system-ui, sans-serif'; ctx.fillStyle = C.text; ctx.fillText(w.label, w.x, w.y - 22);
+    ctx.textAlign = 'right'; ctx.fillStyle = C.acc; ctx.fillText(w.fmt(w.get()), w.x + w.w, w.y - 22); ctx.textAlign = 'left';
+    const t = (w.get() - w.min) / (w.max - w.min);
+    ctx.fillStyle = '#2a3d5c'; ctx.beginPath(); ctx.roundRect(w.x, w.y + w.h / 2 - 6, w.w, 12, 6); ctx.fill();
+    ctx.fillStyle = C.acc; ctx.beginPath(); ctx.roundRect(w.x, w.y + w.h / 2 - 6, w.w * t, 12, 6); ctx.fill();
+    if (w.marks) { ctx.font = '400 20px system-ui, sans-serif'; ctx.fillStyle = C.dim; for (const [v, l] of w.marks) { const mx = w.x + (v - w.min) / (w.max - w.min) * w.w; ctx.fillRect(mx - 1, w.y + w.h / 2 + 8, 2, 8); ctx.textAlign = 'center'; ctx.fillText(l, mx, w.y + w.h / 2 + 28); ctx.textAlign = 'left'; } }
+    ctx.fillStyle = hov ? '#ffffff' : '#d8ecff'; ctx.beginPath(); ctx.arc(w.x + w.w * t, w.y + w.h / 2, hov ? 17 : 15, 0, 7); ctx.fill();
+  } else if (w.type === 'custom') w.draw(ctx, w);
+}
+/* layout helpers */
+function seg(id, x, y, w, h, options, value, onSet, fs) {
+  const out = []; const bw = (w - (options.length - 1) * 8) / options.length;
+  options.forEach(([val, lab], i) => out.push({ id: id + ':' + val, type: 'button', x: x + i * (bw + 8), y, w: bw, h, label: lab, on: value === val, fs, click: () => onSet(val) }));
+  return out;
+}
+function slider(id, x, y, w, label, min, max, step, get, set, fmt, marks) {
+  return { id, type: 'slider', x, y, w, h: 34, label, min, max, step, get, set: v => set(Math.round(v / step) * step), fmt, marks };
+}
+
+/* ---------------- explainer content ---------------- */
+const STEPS = [
+  { mod: 3, title: 'Building a cyclone, piece by piece',
+    text: "A tropical cyclone is a heat engine that runs on energy from a warm ocean. This app builds one up in stages:\n1  Fuel: why warm, moist air rises.\n2  Spin: where the rotation comes from.\n3  Inflow: how friction near the sea draws air into the storm.\nLater parts will add the heat engine, the eye and the ocean's response. The storm on the table is a preview of part 3.",
+    tryThis: 'Point a controller at a button and pull the trigger. Drag a panel by its title bar. Left stick moves you, right stick turns. On a computer: click, drag to look, W A S D to move.',
+    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
+  { mod: 1, title: 'The ocean is the fuel tank',
+    text: 'Cyclones take their energy from the sea, mostly as water vapour rather than as warmth. Evaporating 1 kg of water takes about 2.5 million joules (latent heat), and that energy is released again when the vapour condenses in clouds.\nWarm water evaporates more readily: the amount of vapour air can hold rises by about 7% for every 1°C (the Clausius–Clapeyron relation). The plot shows this curve and the air just above the sea.',
+    tryThis: "Move the sea temperature slider. Watch the vapour content and the 'hidden heat' it carries.",
+    setup() { Object.assign(S.m1, { moist: true, plot: 'cc', SST: 28, RH: 80 }); } },
+  { mod: 1, title: 'Lift some dry air',
+    text: "Imagine a bubble of air (a 'parcel') pushed upward. Pressure falls with height, so the parcel expands and cools: by 9.8°C per km if it is dry.\nThe tropical atmosphere cools more slowly with height (about 6°C per km), so the lifted parcel ends up colder and denser than its surroundings and sinks back. Like a displaced water parcel in a stratified ocean, it is stable.",
+    tryThis: "Press 'Lift parcel'. Watch its temperature tag, and the buoyancy bar beside the column (blue: colder than its surroundings).",
+    setup() { Object.assign(S.m1, { moist: false, plot: 'profile', SST: 28, RH: 80 }); } },
+  { mod: 1, title: 'Now add moisture',
+    text: 'Now the parcel carries vapour from the sea. It still cools at 9.8°C per km until it becomes saturated at cloud base (the lifting condensation level). Above that, vapour condenses and releases its latent heat, so the parcel cools only 4 to 6°C per km.\nOnce it is warmer than its surroundings (the level of free convection) it rises on its own, up to the cold, stable stratosphere at about 15 km: a thunderstorm tower.',
+    tryThis: "Press 'Lift parcel'. Red shading on the plot marks where the parcel is buoyant. Its area (CAPE) is the energy available to drive updrafts.",
+    setup() { Object.assign(S.m1, { moist: true, plot: 'profile', SST: 28, RH: 80 }); } },
+  { mod: 1, title: 'Warmer sea, more fuel',
+    text: 'Cooler water or drier air gives less vapour, a higher cloud base and less CAPE. In this typical tropical atmosphere, air over a sea cooler than about 26°C can barely rise on its own. That is the origin of the rule of thumb that cyclones need water warmer than about 26°C.\nCaveats: the threshold is not fixed, because what matters is the sea compared with the air above it, and both warm as the climate warms. This parcel also never mixes with its surroundings, so real clouds are much less buoyant.',
+    tryThis: 'With humidity at 80%, find the sea temperature below which the parcel can no longer rise freely.',
+    setup() { Object.assign(S.m1, { moist: true, plot: 'profile' }); } },
+  { mod: 2, title: "Earth's spin",
+    text: "Air that is still relative to the ground is still spinning with the Earth. For weather, what counts is the spin about the local vertical, given by the Coriolis parameter f = 2Ω sin(latitude). It is zero at the equator and largest at the poles.\nWith no local spin to concentrate, cyclones almost never form within about 5° of the equator. Most form between 5° and 30° (the shaded bands on the globe).",
+    tryThis: 'Move the latitude slider and watch f (the plot, and the yellow arrow on the globe).',
+    setup() { S.lat = 15; S.hemi = 'S'; S.m2.R0 = 500; S.m2.plot = 'f'; } },
+  { mod: 2, title: 'Pull the ring inward',
+    text: 'Here is a ring of air 1000 km across, at rest relative to the Earth. If air converges toward the centre, the ring shrinks. With nothing to slow it, it keeps its angular momentum, M = r v + ½ f r², like a skater pulling in their arms.\nSo the smaller the ring gets, the faster it must spin: v = f (R₀² − r²) / 2r. A strong wind appears from air that started at rest.',
+    tryThis: "Press 'Pull ring inward'. The white trails show the paths of some of the air, as seen from the ground.",
+    setup() { S.m2.plot = 'v'; S.m2.R0 = 500; } },
+  { mod: 2, title: 'Far too fast',
+    text: 'Pulling air in from 500 km to 30 km at 15° latitude gives about 150 m/s (550 km/h). The strongest cyclones ever measured reach about 90 m/s, and typical ones much less.\nSomething must remove angular momentum on the way in: friction with the sea surface (part 3). The plot compares the ring with the wind profile of a typical cyclone.',
+    tryThis: 'Change the start radius and the latitude, then pull again. Which matters more?',
+    setup() { S.m2.plot = 'v'; } },
+  { mod: 2, title: 'Which way does it turn?',
+    text: 'In the Southern Hemisphere f is negative, so converging air turns clockwise; in the Northern Hemisphere it turns anticlockwise. Cyclones near Australia spin clockwise.\nThis only works for systems hundreds of kilometres across that last for days. A draining sink is far too small and quick for the Earth\'s rotation to matter.',
+    tryThis: 'Switch hemisphere and pull the ring again.',
+    setup() { S.m2.plot = 'v'; } },
+  { mod: 3, title: 'Balanced flow above the surface',
+    text: 'This is a mature cyclone, with low pressure at the centre (the rings are isobars every 5 hPa). Away from the surface, air circles in near balance: the inward push of the pressure gradient is matched by the outward Coriolis and centrifugal effects. This is gradient wind balance, the curved-flow cousin of geostrophic balance in ocean currents.\nFriction is switched off for now, so air just goes round: nothing flows in.',
+    tryThis: 'Watch the yellow parcel and its force arrows (key on the plot panel).',
+    setup() { Object.assign(S.m3, { friction: false, circuit: false, forces: true, isobars: true, drag: 1 }); } },
+  { mod: 3, title: 'Friction near the sea',
+    text: 'Within about 1 km of the surface (the boundary layer), friction with the sea slows the wind. A slower parcel feels weaker Coriolis and centrifugal effects, so the pressure gradient wins and the air turns inward, spiralling across the isobars at roughly 20 to 30°.\nOceanographers know this as Ekman-layer physics: the same reason flow converges in the bottom boundary layer under a cyclonic eddy.',
+    tryThis: 'Compare the lowest layer (spiralling in) with the air above it (circling). The plot shows the inflow speed.',
+    setup() { Object.assign(S.m3, { friction: true, circuit: false, forces: true, isobars: true, drag: 1 }); } },
+  { mod: 3, title: 'Where does the air go?',
+    text: 'Air converging near the centre cannot go down, so it rises in a ring near the strongest winds: the eyewall. At the top, around 14 km, it spreads outward.\nHere the rising and outflow are drawn from the known pattern; only the inflow is calculated. Notice that outflowing air slows its spin and far out turns the other way: angular momentum conservation from part 2, run in reverse.',
+    tryThis: 'Follow the yellow parcel all the way round the circuit.',
+    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } },
+  { mod: 3, title: 'Rougher surfaces',
+    text: 'Raise the surface drag to mimic land, with trees and buildings. The inflow angle grows and air reaches the centre faster, but it loses more angular momentum on the way. Over land a real cyclone also loses its fuel supply from part 1, so it decays.\nIn this part the pressure field is held fixed, so the storm cannot spin down. That feedback needs the full simulation.',
+    tryThis: 'Set the drag to the land end and watch the inflow angle on the plot.',
+    setup() { Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: true, drag: 1 }); } }
+];
+const MODFIRST = { 0: 0, 1: 1, 2: 5, 3: 9 };
+
+/* ---------------- guide panel ---------------- */
+const guide = new Panel({ name: 'guide', title: 'Guide · How a cyclone works', w: 0.56, h: 0.6, ppm: 1600, pos: [0.92, 1.66, -0.85],
+  build(p) {
+    const W = [], st = STEPS[S.step], DW = p.DW, DH = p.DH;
+    const tabs = [[0, 'Start'], [1, '1 Fuel'], [2, '2 Spin'], [3, '3 Inflow']];
+    const curTab = S.step === 0 ? 0 : st.mod;
+    tabs.forEach(([m, lab], i) => W.push({ id: 'tab' + m, type: 'button', x: 24 + i * 214, y: 84, w: 202, h: 56, label: lab, on: curTab === m, click: () => goStep(MODFIRST[m]) }));
+    W.push({ id: 'stepno', type: 'text', x: 28, y: 152, w: 840, text: `Step ${S.step + 1} of ${STEPS.length}`, size: 24, color: C.dim });
+    W.push({ id: 'title2', type: 'text', x: 28, y: 186, w: 840, text: st.title, size: 38, weight: 700, color: '#ffffff' });
+    W.push({ id: 'body', type: 'custom', draw(ctx) {
+      const top = 248, bottom = DH - 110;
+      for (const fs of [27, 25, 23, 21]) {
+        ctx.font = `400 ${fs}px system-ui, sans-serif`;
+        const body = wrapText(ctx, st.text, 840);
+        ctx.font = `600 ${fs}px system-ui, sans-serif`;
+        const tr = wrapText(ctx, 'Try this: ' + st.tryThis, 812);
+        const lh = fs * 1.32, need = body.length * lh + 22 + tr.length * lh + 24;
+        if (need <= bottom - top || fs === 21) {
+          ctx.font = `400 ${fs}px system-ui, sans-serif`; ctx.fillStyle = C.text;
+          body.forEach((l, i) => ctx.fillText(l, 28, top + lh * (i + 0.5)));
+          const ty = top + body.length * lh + 18;
+          ctx.fillStyle = 'rgba(255,209,102,0.1)'; ctx.beginPath(); ctx.roundRect(18, ty - 6, 864, tr.length * lh + 16, 10); ctx.fill();
+          ctx.font = `600 ${fs}px system-ui, sans-serif`; ctx.fillStyle = C.tryc;
+          tr.forEach((l, i) => ctx.fillText(l, 34, ty + 2 + lh * (i + 0.5)));
+          break;
+        }
+      }
+    } });
+    const by = DH - 88;
+    W.push({ id: 'back', type: 'button', x: 24, y: by, w: 260, h: 64, label: '◀  Back', disabled: S.step === 0, click: () => S.step > 0 && goStep(S.step - 1) });
+    W.push({ id: 'replay', type: 'button', x: 320, y: by, w: 260, h: 64, label: '↻  Restart scene', click: () => { resetModule(); markAll(); } });
+    W.push({ id: 'next', type: 'button', x: 616, y: by, w: 260, h: 64, label: 'Next  ▶', disabled: S.step === STEPS.length - 1, click: () => S.step < STEPS.length - 1 && goStep(S.step + 1) });
+    return W;
+  } });
+
+/* ---------------- controls panel ---------------- */
+const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.7, ppm: 1600, pos: [-0.92, 1.6, -0.85],
+  build(p) {
+    const W = []; let y = 86; const X = 30, Wd = 840;
+    W.push(...seg('run', X, y, Wd, 58, [['pause', S.paused ? '▶  Play' : '❚❚  Pause'], ['reset', '↻  Reset']], null, v => { if (v === 'pause') S.paused = !S.paused; else resetModule(); markAll(); }));
+    y += 110;
+    W.push(slider('speed', X, y, Wd, 'Speed', 0.25, 3, 0.25, () => S.speed, v => { S.speed = v; }, v => v.toFixed(2) + '×'));
+    y += 78;
+    const head = t => { W.push({ id: 'h' + y, type: 'text', x: X, y, w: Wd, text: t, size: 26, weight: 700, color: C.acc }); y += 46; };
+    if (S.mod === 1) {
+      head('Part 1 · Fuel');
+      y += 26; W.push(slider('sst', X, y, Wd, 'Sea temperature', 20, 32, 0.5, () => S.m1.SST, v => { S.m1.SST = v; M1.recompute(); }, v => v.toFixed(1) + ' °C', [[26, '26']]));
+      y += 86; W.push(slider('rh', X, y, Wd, 'Relative humidity of the air', 50, 100, 1, () => S.m1.RH, v => { S.m1.RH = v; M1.recompute(); }, v => v.toFixed(0) + ' %'));
+      y += 70; W.push({ id: 'lab1', type: 'text', x: X, y, w: Wd, text: 'Parcel', size: 24, color: C.dim }); y += 36;
+      W.push(...seg('moist', X, y, Wd, 56, [[true, 'Moist air'], [false, 'Dry air']], S.m1.moist, v => { S.m1.moist = v; M1.reset(); }));
+      y += 72;
+      W.push(...seg('act', X, y, Wd, 64, [['lift', '⬆  Lift parcel'], ['drop', '⟲  Start again']], null, v => { if (v === 'lift') M1.lift(); else M1.reset(); }));
+      y += 90; W.push({ id: 'lab2', type: 'text', x: X, y, w: Wd, text: 'Plot', size: 24, color: C.dim }); y += 36;
+      W.push(...seg('plot', X, y, Wd, 56, [['profile', 'Temperature profile'], ['cc', 'Vapour curve']], S.m1.plot, v => { S.m1.plot = v; }));
+      y += 80;
+    } else if (S.mod === 2) {
+      head('Part 2 · Spin');
+      y += 26; W.push(slider('lat', X, y, Wd, 'Latitude', 0, 30, 1, () => S.lat, v => { S.lat = v; }, v => v.toFixed(0) + '°', [[5, '5'], [30, '30']]));
+      y += 70; W.push(...seg('hemi', X, y, Wd, 56, [['S', 'Southern Hemisphere'], ['N', 'Northern']], S.hemi, v => { S.hemi = v; }));
+      y += 100; W.push(slider('r0', X, y, Wd, 'Starting radius of the ring', 100, 800, 50, () => S.m2.R0, v => { S.m2.R0 = v; M2.reset(); }, v => v.toFixed(0) + ' km'));
+      y += 72;
+      W.push(...seg('act', X, y, Wd, 64, [['pull', '⇥  Pull ring inward'], ['reset', '⟲  Reset ring']], null, v => { if (v === 'pull') { if (M2.r <= M2.rmin + 1) M2.reset(); M2.pulling = true; } else M2.reset(); }));
+      y += 90; W.push({ id: 'lab2', type: 'text', x: X, y, w: Wd, text: 'Plot', size: 24, color: C.dim }); y += 36;
+      W.push(...seg('plot', X, y, Wd, 56, [['v', 'Wind speed vs radius'], ['f', 'Spin vs latitude']], S.m2.plot, v => { S.m2.plot = v; }));
+      y += 72;
+    } else {
+      head('Part 3 · Inflow');
+      W.push(...seg('fric', X, y, Wd, 56, [[false, 'Friction off'], [true, 'Friction on']], S.m3.friction, v => { S.m3.friction = v; }));
+      y += 100; W.push(slider('drag', X, y, Wd, 'Surface drag', 1, 6, 0.5, () => S.m3.drag, v => { S.m3.drag = v; }, v => '×' + v.toFixed(1), [[1, 'sea'], [4, 'land']]));
+      y += 76;
+      W.push(...seg('circ', X, y, Wd, 56, [[false, 'Inflow only'], [true, 'Show rising + outflow']], S.m3.circuit, v => { S.m3.circuit = v; }, 25));
+      y += 68;
+      W.push(...seg('forces', X, y, 410, 56, [[true, 'Forces'], [false, 'No forces']], S.m3.forces, v => { S.m3.forces = v; }, 24));
+      W.push(...seg('iso', X + 430, y, 410, 56, [[true, 'Isobars'], [false, 'None']], S.m3.isobars, v => { S.m3.isobars = v; }, 24));
+      y += 68;
+      W.push(...seg('hemi', X, y, Wd, 56, [['S', 'Southern Hemisphere'], ['N', 'Northern']], S.hemi, v => { S.hemi = v; resetModule(); }, 25));
+      y += 68;
+    }
+    if (S.mod !== 1) {
+      W.push({ id: 'lab3', type: 'text', x: X, y, w: Wd, text: 'Size', size: 24, color: C.dim }); y += 36;
+      W.push(...seg('view', X, y, Wd, 56, [['table', 'Table top'], ['inside', 'Stand inside (5×)']], S.view, v => { S.view = v; applyView(); }));
+      y += 70;
+    }
+    W.push({ id: 'home', type: 'button', x: X, y: p.DH - 80, w: Wd, h: 54, label: 'Put panels back · recentre me', fs: 24, click: () => { rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); panels.forEach(q => q.place()); } });
+    return W;
+  } });
+
+/* ---------------- plot panel ---------------- */
+let plotDirty = true;
+const plot = new Panel({ name: 'plot', title: 'Measurements', w: 0.56, h: 0.44, ppm: 1300, pos: [0.92, 1.09, -0.78],
+  build(p) { return [{ id: 'plot', type: 'custom', draw(ctx) { drawPlot(ctx, p.DW, p.DH); } }]; } });
+
+function axes(ctx, x, y, w, h, xr, yr, xt, yt, xl, yl) {
+  const X = v => x + (v - xr[0]) / (xr[1] - xr[0]) * w, Y = v => y + h - (v - yr[0]) / (yr[1] - yr[0]) * h;
+  ctx.strokeStyle = '#3a5478'; ctx.lineWidth = 1.5; ctx.fillStyle = C.dim; ctx.font = '400 19px system-ui, sans-serif';
+  ctx.textAlign = 'center'; for (const v of xt) { ctx.beginPath(); ctx.moveTo(X(v), y); ctx.lineTo(X(v), y + h); ctx.stroke(); ctx.fillText(v, X(v), y + h + 18); }
+  ctx.textAlign = 'right'; for (const v of yt) { ctx.beginPath(); ctx.moveTo(x, Y(v)); ctx.lineTo(x + w, Y(v)); ctx.stroke(); ctx.fillText(v, x - 8, Y(v)); }
+  ctx.textAlign = 'center'; ctx.fillStyle = C.text; ctx.font = '500 20px system-ui, sans-serif'; ctx.fillText(xl, x + w / 2, y + h + 44);
+  ctx.save(); ctx.translate(x - 54, y + h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(yl, 0, 0); ctx.restore(); ctx.textAlign = 'left';
+  ctx.strokeStyle = '#6f88aa'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+  return { X, Y };
+}
+function line(ctx, pts, col, wd, dash) { ctx.strokeStyle = col; ctx.lineWidth = wd || 3; ctx.setLineDash(dash || []); ctx.beginPath(); pts.forEach(([a, b], i) => i ? ctx.lineTo(a, b) : ctx.moveTo(a, b)); ctx.stroke(); ctx.setLineDash([]); }
+function kv(ctx, x, y, items, colW) {
+  ctx.font = '400 21px system-ui, sans-serif';
+  items.forEach(([k, v, c], i) => { const cx = x + (i % 2) * colW, cy = y + Math.floor(i / 2) * 30; ctx.fillStyle = C.dim; ctx.fillText(k, cx, cy); ctx.fillStyle = c || C.text; ctx.font = '600 21px system-ui, sans-serif'; ctx.fillText(v, cx + colW * 0.52, cy); ctx.font = '400 21px system-ui, sans-serif'; });
+}
+let fpsTxt = '';
+function drawPlot(ctx, DW, DH) {
+  ctx.textBaseline = 'middle';
+  if (S.mod === 1) {
+    const P = M1.prof;
+    if (S.m1.plot === 'cc') {
+      const a = axes(ctx, 110, 84, 520, 470, [0, 35], [0, 40], [0, 5, 10, 15, 20, 25, 30, 35], [0, 10, 20, 30, 40], 'Air temperature (°C)', 'Vapour (g per kg of air)');
+      const pts = []; for (let T = 0; T <= 35; T += 0.5) pts.push([a.X(T), a.Y(1000 * TH.rsat(T + 273.15, 101300))]);
+      line(ctx, pts, '#5ec8ff', 3);
+      const Ta = S.m1.SST - 1, qs = 1000 * TH.rsat(Ta + 273.15, 101300), q = qs * S.m1.RH / 100;
+      ctx.fillStyle = '#5ec8ff'; ctx.beginPath(); ctx.arc(a.X(Ta), a.Y(qs), 8, 0, 7); ctx.fill();
+      ctx.fillStyle = '#ffd166'; ctx.beginPath(); ctx.arc(a.X(Ta), a.Y(q), 8, 0, 7); ctx.fill();
+      ctx.font = '500 19px system-ui, sans-serif'; ctx.fillStyle = '#5ec8ff'; ctx.fillText('saturated (maximum)', a.X(1), a.Y(36));
+      ctx.fillStyle = '#ffd166'; ctx.fillText('air above the sea', a.X(1), a.Y(32.5));
+      const lat = Lv * q / 1000;
+      kv(ctx, 655, 120, [], 0);
+      ctx.font = '400 21px system-ui, sans-serif';
+      const rows = [['Sea', S.m1.SST.toFixed(1) + ' °C'], ['Air', Ta.toFixed(1) + ' °C'], ['Humidity', S.m1.RH + ' %'], ['Vapour', q.toFixed(1) + ' g/kg'],
+        ['Hidden heat', (lat / 1000).toFixed(0) + ' kJ/kg'], ['would warm air by', (lat / cp).toFixed(0) + ' °C'], ['+1 °C sea gives', '+' + (100 * (TH.rsat(Ta + 274.15, 101300) / TH.rsat(Ta + 273.15, 101300) - 1)).toFixed(1) + '% vapour']];
+      rows.forEach(([k, v], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 662, 104 + i * 70); ctx.fillStyle = C.text; ctx.font = '600 23px system-ui, sans-serif'; ctx.fillText(v, 662, 132 + i * 70); ctx.font = '400 21px system-ui, sans-serif'; });
+    } else {
+      // temperature profile (left) and buoyancy (right)
+      const a = axes(ctx, 92, 84, 290, 470, [-80, 30], [0, 18], [-80, -40, 0, 30], [0, 3, 6, 9, 12, 15, 18], 'Temperature (°C)', 'Height (km)');
+      const env = [], par = [], dry = [];
+      for (let i = 0; i <= 360; i += 4) { const z = i * 50; env.push([a.X(TH.Te[i] - 273.15), a.Y(z / 1000)]); par.push([a.X(Math.max(-80, P.Tp[i] - 273.15)), a.Y(z / 1000)]); if (P.Td[i] > 193) dry.push([a.X(P.Td[i] - 273.15), a.Y(z / 1000)]); }
+      if (S.m1.moist) line(ctx, dry, '#8899aa', 2, [6, 6]);
+      line(ctx, env, '#ffffff', 3); line(ctx, par, '#ff6b5a', 3);
+      const b = axes(ctx, 466, 84, 214, 470, [-10, 20], [0, 18], [-10, 0, 10, 20], [0, 3, 6, 9, 12, 15, 18], 'Parcel minus air (°C)', '');
+      ctx.globalAlpha = 0.55;
+      for (let i = 0; i < 360; i += 2) {
+        const z = i * 50, d = P.Tp[i] - TH.Te[i];
+        ctx.fillStyle = d > 0 ? '#ff5a4a' : '#4a8cff';
+        const x0 = b.X(0), x1 = b.X(clamp(d, -10, 20));
+        ctx.fillRect(Math.min(x0, x1), b.Y((z + 100) / 1000), Math.abs(x1 - x0), b.Y(z / 1000) - b.Y((z + 100) / 1000) + 0.5);
+      }
+      ctx.globalAlpha = 1;
+      line(ctx, [[b.X(0), b.Y(0)], [b.X(0), b.Y(18)]], '#ffffff', 1.5);
+      // current parcel height
+      for (const ax of [a, b]) line(ctx, [[ax === a ? 92 : 466, ax.Y(M1.z / 1000)], [ax === a ? 382 : 680, ax.Y(M1.z / 1000)]], '#ffd166', 2, [4, 4]);
+      ctx.font = '500 18px system-ui, sans-serif';
+      ctx.fillStyle = '#ffffff'; ctx.fillText('surrounding air', a.X(-78), a.Y(17.3));
+      ctx.fillStyle = '#ff6b5a'; ctx.fillText('parcel', a.X(-78), a.Y(16.4));
+      if (S.m1.moist) { ctx.fillStyle = '#8899aa'; ctx.fillText('dry (9.8 °C/km)', a.X(-10), a.Y(1.5)); }
+      const f1 = v => v === null ? '–' : (v / 1000).toFixed(1) + ' km';
+      ctx.font = '400 20px system-ui, sans-serif';
+      const rows = [['CAPE', P.lfc === null ? '0 (no free ascent)' : P.cape.toFixed(0) + ' J/kg'], ['Cloud base', S.m1.moist ? f1(P.lcl) : '–'], ['Free ascent from', f1(P.lfc)], ['Cloud top', f1(P.el)], ['Vapour', (1000 * P.r0).toFixed(1) + ' g/kg'], ['Parcel height', (M1.z / 1000).toFixed(1) + ' km']];
+      rows.forEach(([k, v], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 712, 100 + i * 84); ctx.fillStyle = k === 'CAPE' ? '#ffb3a8' : C.text; ctx.font = '600 21px system-ui, sans-serif'; wrapText(ctx, v, 175).forEach((l, j) => ctx.fillText(l, 712, 126 + i * 84 + j * 24)); ctx.font = '400 20px system-ui, sans-serif'; });
+    }
+  } else if (S.mod === 2) {
+    const f = fCor();
+    if (S.m2.plot === 'f') {
+      const a = axes(ctx, 120, 84, 560, 470, [0, 90], [0, 15], [0, 15, 30, 45, 60, 75, 90], [0, 5, 10, 15], 'Latitude (°)', '|f| (×10⁻⁵ per second)');
+      const pts = []; for (let l = 0; l <= 90; l++) pts.push([a.X(l), a.Y(2 * OMEGA * Math.sin(l * Math.PI / 180) * 1e5)]);
+      ctx.fillStyle = 'rgba(255,170,80,0.18)'; ctx.fillRect(a.X(5), 84, a.X(30) - a.X(5), 470);
+      line(ctx, pts, '#ffe07a', 3);
+      ctx.fillStyle = '#ffe07a'; ctx.beginPath(); ctx.arc(a.X(S.lat), a.Y(Math.abs(f) * 1e5), 9, 0, 7); ctx.fill();
+      ctx.font = '500 19px system-ui, sans-serif'; ctx.fillStyle = '#ffb870'; ctx.fillText('most cyclones', a.X(6), 108);
+      ctx.font = '400 21px system-ui, sans-serif';
+      const rows = [['Latitude', S.lat + '° ' + S.hemi], ['f', (f * 1e5).toFixed(2) + ' ×10⁻⁵ /s'], ['Inertial period (2π/f)', isFinite(1 / Math.abs(f)) && f !== 0 ? (2 * Math.PI / Math.abs(f) / 3600).toFixed(0) + ' hours' : 'never']];
+      rows.forEach(([k, v], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 710, 120 + i * 70); ctx.fillStyle = C.text; ctx.font = '600 22px system-ui, sans-serif'; ctx.fillText(v, 710, 148 + i * 70); ctx.font = '400 21px system-ui, sans-serif'; });
+    } else {
+      const R0 = S.m2.R0;
+      const a = axes(ctx, 110, 84, 560, 470, [0, 800], [0, 250], [0, 200, 400, 600, 800], [0, 50, 100, 150, 200, 250], 'Radius (km)', 'Wind speed (m/s)');
+      const pts = []; for (let r = 30; r <= R0; r += 5) pts.push([a.X(r), a.Y(clamp(Math.abs(f) * ((R0 * 1e3) ** 2 - (r * 1e3) ** 2) / (2 * r * 1e3), 0, 250))]);
+      line(ctx, pts, '#ffe07a', 3);
+      const typ = []; for (let r = 5; r <= 800; r += 5) typ.push([a.X(r), a.Y(Math.abs(VX.vg(r * 1e3)))]);
+      line(ctx, typ, '#9fb3cf', 2.5, [8, 6]);
+      line(ctx, [[a.X(0), a.Y(90)], [a.X(800), a.Y(90)]], '#ff7a6b', 1.5, [3, 5]);
+      const v = Math.abs(M2.v());
+      ctx.fillStyle = '#ffe07a'; ctx.beginPath(); ctx.arc(a.X(M2.r / 1e3), a.Y(clamp(v, 0, 250)), 9, 0, 7); ctx.fill();
+      ctx.font = '500 18px system-ui, sans-serif';
+      ctx.fillStyle = '#ffe07a'; ctx.fillText('ring, angular momentum kept', a.X(330), a.Y(232));
+      ctx.fillStyle = '#9fb3cf'; ctx.fillText('typical cyclone (dashed)', a.X(330), a.Y(210));
+      ctx.fillStyle = '#ff7a6b'; ctx.fillText('strongest measured ≈ 90 m/s', a.X(330), a.Y(98));
+      ctx.font = '400 21px system-ui, sans-serif';
+      const rows = [['f', (f * 1e5).toFixed(2) + ' ×10⁻⁵ /s'], ['Start radius', R0 + ' km'], ['Radius now', (M2.r / 1e3).toFixed(0) + ' km'], ['Wind', v.toFixed(0) + ' m/s'], ['', (v * 3.6).toFixed(0) + ' km/h'], ['Turning', M2.v() === 0 ? '–' : ((M2.v() > 0) ? 'anticlockwise' : 'clockwise')]];
+      rows.forEach(([k, val], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 706, 104 + i * 76); ctx.fillStyle = C.text; ctx.font = '600 22px system-ui, sans-serif'; ctx.fillText(val, 706, 130 + i * 76); ctx.font = '400 21px system-ui, sans-serif'; });
+    }
+  } else {
+    const a = axes(ctx, 100, 84, 540, 440, [0, 500], [0, 60], [0, 100, 200, 300, 400, 500], [0, 20, 40, 60], 'Distance from centre (km)', 'Speed (m/s)');
+    const vg = []; for (let r = 5; r <= 500; r += 5) vg.push([a.X(r), a.Y(Math.abs(VX.vg(r * 1e3)))]);
+    line(ctx, vg, '#d8e4f5', 2.5, [8, 6]);
+    const vt = [], ur = [];
+    for (let b = 0; b < 25; b++) { const r = b * 20 + 10; if (!isNaN(M3.stats.vt[b])) vt.push([a.X(r), a.Y(M3.stats.vt[b])]); if (!isNaN(M3.stats.ur[b])) ur.push([a.X(r), a.Y(clamp(M3.stats.ur[b], 0, 60))]); }
+    if (vt.length > 1) line(ctx, vt, '#ffd166', 3);
+    if (ur.length > 1) line(ctx, ur, '#ff5a5a', 3);
+    ctx.font = '500 18px system-ui, sans-serif';
+    ctx.fillStyle = '#d8e4f5'; ctx.fillText('balanced wind (dashed)', a.X(250), a.Y(56));
+    ctx.fillStyle = '#ffd166'; ctx.fillText('near-surface: around', a.X(250), a.Y(50));
+    ctx.fillStyle = '#ff5a5a'; ctx.fillText('near-surface: inward', a.X(250), a.Y(44));
+    // mean inflow angle 100 to 300 km
+    let sa = 0, n = 0; for (let b = 5; b < 15; b++) if (!isNaN(M3.stats.vt[b])) { sa += Math.atan2(M3.stats.ur[b], M3.stats.vt[b]) * 180 / Math.PI; n++; }
+    ctx.font = '400 21px system-ui, sans-serif';
+    const rows = [['Inflow angle', n && S.m3.friction ? (sa / n).toFixed(0) + '°' : (S.m3.friction ? '…' : '0°')], ['(100 to 300 km)', ''], ['Central pressure', (VX.pEnv - VX.dP / 100).toFixed(0) + ' hPa'], ['Max balanced wind', Math.max(...[...Array(100)].map((_, i) => Math.abs(VX.vg((i + 5) * 2e3)))).toFixed(0) + ' m/s'], ['Drag', '×' + S.m3.drag.toFixed(1)]];
+    rows.forEach(([k, v], i) => { ctx.fillStyle = C.dim; ctx.fillText(k, 680, 100 + i * 70); ctx.fillStyle = C.text; ctx.font = '600 22px system-ui, sans-serif'; ctx.fillText(v, 680, 126 + i * 70); ctx.font = '400 21px system-ui, sans-serif'; });
+    if (S.m3.forces) {
+      const keys = [['vel', 'velocity'], ['pgf', 'pressure'], ['cor', 'Coriolis'], ['cen', 'centrifugal'], ['fric', 'friction']];
+      keys.forEach(([k, l], i) => { const x = 40 + i * 164, y = DH - 48; ctx.fillStyle = '#' + M3.AC[k].toString(16).padStart(6, '0'); ctx.fillRect(x, y - 4, 34, 8); ctx.beginPath(); ctx.moveTo(x + 34, y - 10); ctx.lineTo(x + 46, y); ctx.lineTo(x + 34, y + 10); ctx.fill(); ctx.fillStyle = C.text; ctx.font = '500 20px system-ui, sans-serif'; ctx.fillText(l, x + 52, y); });
+    }
+  }
+  ctx.fillStyle = '#5f7594'; ctx.font = '400 16px system-ui, sans-serif'; ctx.textAlign = 'right'; ctx.fillText(fpsTxt, DW - 20, DH - 18); ctx.textAlign = 'left';
+}
+
+/* =====================================================================
+   step / module management
+   ===================================================================== */
+function markAll() { panels.forEach(p => p.dirty = true); plotDirty = true; }
+function resetModule() { if (S.mod === 1) M1.reset(); else if (S.mod === 2) M2.reset(); else M3.reset(); }
+function showModule() {
+  M1.group.visible = S.mod === 1;
+  table.visible = S.mod !== 1;
+  M2.group.visible = S.mod === 2; globe.visible = S.mod === 2;
+  M3.group.visible = S.mod === 3;
+  scaleLabel.userData.set(S.mod === 2 ? 'Disc radius 800 km (rings every 100 km)' : 'Disc radius 550 km · heights stretched about 22×');
+  applyView();
+}
+function goStep(i) {
+  const prev = S.mod;
+  S.step = i; const st = STEPS[i]; S.mod = st.mod; st.setup(); S.paused = false;
+  showModule();
+  if (S.mod === 1) M1.reset(); else if (S.mod === 2) M2.reset(); else M3.reset();
+  void prev; markAll();
+}
+function applyIsobars() { M3.isobars.visible = S.m3.isobars; M3.eyewall.visible = S.m3.circuit; }
+
+/* =====================================================================
+   INPUT: controllers, mouse, thumbsticks
+   ===================================================================== */
+const rc = new THREE.Raycaster();
+const meshes = () => panels.map(p => p.mesh);
+const ptrs = {};
+function mkPtr(id) { return ptrs[id] = { id, ray: new THREE.Ray(), ok: false, cap: null, hoverPanel: null }; }
+['L', 'R', 'M'].forEach(mkPtr);
+const hands = { L: document.getElementById('handL'), R: document.getElementById('handR') };
+const connected = { L: false, R: false };
+for (const k of ['L', 'R']) {
+  hands[k].addEventListener('controllerconnected', () => connected[k] = true);
+  hands[k].addEventListener('controllerdisconnected', () => connected[k] = false);
+  hands[k].addEventListener('triggerdown', () => pointerDown(ptrs[k]));
+  hands[k].addEventListener('triggerup', () => pointerUp(ptrs[k]));
+}
+const stick = { L: [0, 0], R: [0, 0] }; let snapArmed = true;
+hands.L.addEventListener('thumbstickmoved', e => stick.L = [e.detail.x, e.detail.y]);
+hands.R.addEventListener('thumbstickmoved', e => stick.R = [e.detail.x, e.detail.y]);
+
+function intersect(ptr) {
+  rc.ray.copy(ptr.ray); rc.far = 8;
+  const hits = rc.intersectObjects(meshes(), false);
+  if (!hits.length) return null;
+  const h = hits[0]; const p = panels.find(q => q.mesh === h.object);
+  return { panel: p, uv: h.uv, point: h.point, dist: h.distance };
+}
+function planeUV(panel, ray) {
+  const n = new THREE.Vector3(0, 0, 1).applyQuaternion(panel.mesh.getWorldQuaternion(new THREE.Quaternion()));
+  const pl = new THREE.Plane().setFromNormalAndCoplanarPoint(n, panel.mesh.getWorldPosition(new THREE.Vector3()));
+  const hit = ray.intersectPlane(pl, new THREE.Vector3()); if (!hit) return null;
+  const loc = panel.mesh.worldToLocal(hit.clone());
+  return new THREE.Vector2(loc.x / panel.wM + 0.5, loc.y / panel.hM + 0.5);
+}
+function pointerDown(ptr) {
+  if (!ptr.ok) return false;
+  const h = intersect(ptr); if (!h) return false;
+  const p = h.panel, [px, py] = p.uvToPx(h.uv), w = p.hitWidget(px, py);
+  if (!w) return true;
+  if (w.id === 'title') { ptr.cap = { panel: p, move: true, dist: h.dist, off: p.obj.position.clone().sub(h.point) }; return true; }
+  if (w.type === 'slider') { ptr.cap = { panel: p, slider: w.id }; sliderSet(p, w, px); return true; }
+  if (w.click && !w.disabled) { w.click(); markAll(); applyIsobars(); }
+  return true;
+}
+function sliderSet(p, w, px) { const t = clamp((px - w.x) / w.w, 0, 1); w.set(w.min + t * (w.max - w.min)); p.dirty = true; plotDirty = true; }
+function pointerUp(ptr) { ptr.cap = null; }
+function pointerDrag(ptr) {
+  const c = ptr.cap; if (!c) return;
+  if (c.move) {
+    const pos = ptr.ray.at(c.dist, new THREE.Vector3()).add(c.off);
+    c.panel.obj.position.copy(pos); c.panel.faceViewer();
+  } else if (c.slider) {
+    const uv = planeUV(c.panel, ptr.ray); if (!uv) return;
+    const w = c.panel.widgets.find(q => q.id === c.slider); if (!w) return;
+    sliderSet(c.panel, w, c.panel.uvToPx(uv)[0]);
+  }
+}
+// mouse (desktop only)
+const mouse = { ndc: new THREE.Vector2(9, 9), inside: false };
+function mouseRay() { rc.setFromCamera(mouse.ndc, sceneEl.camera); ptrs.M.ray.copy(rc.ray); ptrs.M.ok = !sceneEl.is('vr-mode') && mouse.inside; }
+function updMouse(e) { const r = sceneEl.canvas.getBoundingClientRect(); mouse.ndc.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1); mouse.inside = true; }
+window.addEventListener('mousedown', e => {
+  if (!sceneEl.canvas || e.target !== sceneEl.canvas) return;
+  updMouse(e); mouseRay();
+  if (pointerDown(ptrs.M)) { e.stopImmediatePropagation(); e.preventDefault(); }
+}, true);
+window.addEventListener('mousemove', e => { if (sceneEl.canvas) updMouse(e); }, true);
+window.addEventListener('mouseup', () => pointerUp(ptrs.M), true);
+sceneEl.addEventListener('enter-vr', () => { document.getElementById('hint').style.display = 'none'; mouse.inside = false; });
+sceneEl.addEventListener('exit-vr', () => { document.getElementById('hint').style.display = ''; });
+
+/* =====================================================================
+   main loop
+   ===================================================================== */
+let fpsN = 0, fpsT = 0, plotT = 0;
+AFRAME.registerComponent('cyclone-app', {
+  tick(t, dtMs) {
+    const dt = Math.min((dtMs || 16) / 1000, 0.1), ts = t / 1000;
+    // pointers
+    mouseRay();
+    for (const k of ['L', 'R']) {
+      const comp = hands[k].components.raycaster;
+      ptrs[k].ok = connected[k] && !!comp;
+      if (ptrs[k].ok) ptrs[k].ray.copy(comp.raycaster.ray);
+    }
+    const hov = new Map();
+    for (const id of ['L', 'R', 'M']) {
+      const ptr = ptrs[id]; if (!ptr.ok) continue;
+      if (ptr.cap) { pointerDrag(ptr); continue; }
+      const h = intersect(ptr);
+      if (h) { const w = h.panel.hitWidget(...h.panel.uvToPx(h.uv)); if (w) hov.set(h.panel, w.id); }
+    }
+    for (const p of panels) { const want = hov.get(p) || null; if (p.hover !== want) { p.hover = want; p.dirty = true; } }
+    // locomotion
+    if (sceneEl.is('vr-mode')) {
+      const [sx, sy] = stick.L;
+      if (Math.abs(sx) > 0.15 || Math.abs(sy) > 0.15) {
+        const q = new THREE.Quaternion(); sceneEl.camera.getWorldQuaternion(q);
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q); fwd.y = 0; fwd.normalize();
+        const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q); right.y = 0; right.normalize();
+        rig.position.addScaledVector(fwd, -sy * 1.6 * dt).addScaledVector(right, sx * 1.6 * dt);
+      }
+      const rx = stick.R[0];
+      if (Math.abs(rx) > 0.7 && snapArmed) { rig.rotation.y -= Math.sign(rx) * Math.PI / 6; snapArmed = false; }
+      if (Math.abs(rx) < 0.3) snapArmed = true;
+    }
+    // simulation
+    if (S.mod === 1) M1.update(dt, ts); else if (S.mod === 2) M2.update(dt, ts); else M3.update(dt, ts);
+    applyIsobars();
+    // panels
+    fpsN++; fpsT += dt; if (fpsT > 1) { fpsTxt = (fpsN / fpsT).toFixed(0) + ' fps'; fpsN = 0; fpsT = 0; }
+    plotT -= dt;
+    if (plotT <= 0) { plotT = 0.14; plot.dirty = true; }
+    for (const p of panels) if (p.dirty) p.redraw();
+    plotDirty = false;
+  }
+});
+sceneEl.setAttribute('cyclone-app', '');
+window.APP = { S, M1, M2, M3, TH, VX, goStep, panels, markAll, resetModule, pointerDown, ptrs };
+M1.reset(); M2.reset();
+goStep(0);
+}
+if (sceneEl.hasLoaded) start(); else sceneEl.addEventListener('loaded', start);
+})();
+</script>
+</body>
+</html>
