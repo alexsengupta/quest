@@ -12,7 +12,7 @@
 </style>
 </head>
 <body>
-<div id="hint">Computer: click buttons on the panels · drag empty space to look · W A S D to move · drag a panel by its title bar</div>
+<div id="hint">Computer: click buttons on the panels · drag empty space to look · W A S D to move · drag a panel by its title bar · double-click the sea to release tracers</div>
 <a-scene renderer="antialias: true; colorManagement: true" loading-screen="enabled: false" background="color: #05070d">
   <a-entity id="rig">
     <a-entity id="cam" camera position="0 1.6 0" look-controls="pointerLockEnabled: false" wasd-controls="acceleration: 18"></a-entity>
@@ -39,13 +39,19 @@ const g = 9.81, Rd = 287.04, cp = 1005, Lv = 2.5e6, EPS = 0.622, OMEGA = 7.292e-
 
 /* ---------------- shared state ---------------- */
 const S = {
+  mode: 'story', showData: false, noRot: false,
   step: 0, mod: 3, paused: false, speed: 1, view: 'table',
   lat: 15, hemi: 'S',
   m1: { SST: 28, RH: 80, moist: true, plot: 'profile' },
   m2: { R0: 500, plot: 'v' },
-  m3: { friction: true, drag: 1, circuit: true, forces: false, isobars: true, real: false, cut: false, light: false }
+  m3: { friction: true, drag: 1, circuit: true, forces: false, isobars: true, real: false, cut: false, light: false, ocean: 'off' }
 };
-function fCor() { return 2 * OMEGA * Math.sin(S.lat * Math.PI / 180) * (S.hemi === 'S' ? -1 : 1); }
+function fCor() { return S.noRot ? 0 : 2 * OMEGA * Math.sin(S.lat * Math.PI / 180) * (S.hemi === 'S' ? -1 : 1); }
+function hemiSign() { return S.hemi === 'S' ? -1 : 1; }
+/* Stage of the storm. The story explainer changes these; everywhere else they stay at the mature-storm values.
+   kw = how much of each cloud family is shown: eyewall, canopy, rainbands, low cumulus, rain veil, layered fill, early cluster. */
+const ST = { i: 0, kw: [1, 1, 1, 1, 1, 1, 0], rain: 1, spin: 1, rest: false, hideMid: false, parcels: true, iso: false,
+  vap: 0, up: 0, sink: 0, heat: 0, dP: 5000, dPRate: 3000, temp: 0, labels: [] };
 
 /* =====================================================================
    MODULE 1 PHYSICS: moist thermodynamics
@@ -399,10 +405,13 @@ const stormRoot = new THREE.Group(); stormRoot.position.y = TABLE_Y; table.add(s
    streaks along the inflow spirals, with a darker sea under the cloud canopy. */
 function stormSeaMaterial(base) {
   return new THREE.ShaderMaterial({
-    uniforms: { uT: { value: 0 }, uCol: { value: new THREE.Color(base) }, uReal: { value: 0 }, uSign: { value: -1 }, uF: { value: 3.77e-5 },
+    uniforms: { uT: { value: 0 }, uCol: { value: new THREE.Color(base) }, uReal: { value: 0 }, uSign: { value: -1 }, uF: { value: 3.77e-5 }, uTemp: { value: 0 }, uCool: { value: 0 },
       uHSinv: { value: 500000 }, uRm: { value: 40e3 }, uB: { value: 1.6 }, uDPB: { value: 6957 } },
     vertexShader: 'varying vec2 vU; void main(){ vU = position.xy; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
-    fragmentShader: `uniform float uT, uReal, uSign, uF, uHSinv, uRm, uB, uDPB; uniform vec3 uCol; varying vec2 vU;
+    fragmentShader: `uniform float uT, uReal, uSign, uF, uHSinv, uRm, uB, uDPB, uTemp, uCool; uniform vec3 uCol; varying vec2 vU;
+      vec3 tmap(float T){ float t = clamp((T - 20.0)/9.5, 0.0, 1.0);     // same colours as the ocean slice
+        vec3 c = mix(vec3(0.10,0.22,0.62), vec3(0.20,0.70,0.75), smoothstep(0.0, 0.5, t));
+        c = mix(c, vec3(0.98,0.80,0.35), smoothstep(0.5, 0.8, t)); return mix(c, vec3(0.93,0.36,0.20), smoothstep(0.8, 1.0, t)); }
       const float TA = 0.4663;                       // tan(25 deg): inflow angle of the streaks
       float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7)))*43758.5453); }
       float pn(vec2 x, vec2 per){ vec2 i = floor(x), f = fract(x); f = f*f*(3.0-2.0*f);
@@ -415,10 +424,12 @@ function stormSeaMaterial(base) {
       void main(){ vec2 p = vU*6.0;
         float w = sin(p.x*1.7+uT*0.9)*0.5 + sin(p.y*2.3-uT*1.1)*0.5 + sin((p.x+p.y)*3.1+uT*1.7)*0.35;
         vec3 simple = uCol*(0.85+0.12*w);
-        if (uReal < 0.01) { gl_FragColor = vec4(simple, 1.0); return; }
+        if (uReal < 0.01 && uTemp < 0.01) { gl_FragColor = vec4(simple, 1.0); return; }
         float r = max(length(vU)*uHSinv, 3000.0), th = atan(vU.y, vU.x);
         float a = pow(uRm/r, uB), P = uDPB*a/r*exp(-a), hf = 0.5*r*uF;
         float U = 0.8*(sqrt(r*P + hf*hf) - hf);      // near-surface wind, m/s
+        float cool = uCool*clamp(pow(U/40.0, 1.7), 0.0, 1.2);
+        vec3 tcol = tmap(29.0 - cool)*(0.9 + 0.08*w); float tamt = uTemp*(0.25 + 0.65*clamp(cool/1.6, 0.0, 1.0));
         float W = clamp(3.84e-6*pow(max(U, 0.01), 3.41), 0.0, 1.0);
         float om = U/r*900.0, lr = log(r/uRm);
         float p1 = fract(uT/3.0), p2 = fract(uT/3.0 + 0.5);
@@ -428,18 +439,30 @@ function stormSeaMaterial(base) {
         float shadow = smoothstep(360000.0, 150000.0, r) * smoothstep(0.75*uRm, 1.3*uRm, r);
         vec3 deep = mix(vec3(0.03,0.17,0.33), vec3(0.09,0.17,0.21), shadow) * (0.9 + 0.10*w + (0.3 + 1.1*clamp(U/25.0, 0.0, 1.0))*(n - 0.5));
         vec3 real = mix(deep, vec3(0.90,0.93,0.95)*(1.0 - 0.38*shadow), foam);
-        gl_FragColor = vec4(mix(simple, real, uReal), 1.0); }`
+        gl_FragColor = vec4(mix(mix(simple, real, uReal), tcol, tamt*(1.0 - 0.75*foam*uReal)), 1.0); }`
   });
 }
 const disc = new THREE.Mesh(new THREE.CircleGeometry(RD, 128), stormSeaMaterial(0x14548a));
+const discFull = disc.geometry, discCut = new THREE.CircleGeometry(RD, 128, 5.585, 4.538);   // the cut version leaves a 100 degree wedge open towards the viewer
 disc.rotation.x = -Math.PI / 2; disc.position.y = 0.001; stormRoot.add(disc);
 const scaleLabel = makeLabel('', { size: 0.045, center: [0.5, 0] }); scaleLabel.position.set(0, 0.03, RD + 0.02); table.add(scaleLabel);
-function applyView() {
-  const inside = S.view === 'inside' && S.mod !== 1;
-  stormRoot.scale.setScalar(inside ? 5 : 1);
+/* Table top: disc 2.2 m across, heights stretched 22x. Walk-in: 20x wider and 10x taller (heights stretched 11x), so the eye is
+   about 4 m across at head height. The viewer starts about 170 km from the centre. */
+function putUserAt(x, z) {
+  rig.updateMatrixWorld(); const c = new THREE.Vector3(); camEl.object3D.getWorldPosition(c);
+  rig.position.x += x - c.x; rig.position.z += z - c.z;
+  panels.forEach(q => { if (!q.hidden) q.place(); });
+}
+function applyView(moved) {
+  const inside = S.view === 'inside' && S.mod === 3 && S.mode !== 'story';
+  stormRoot.scale.set(inside ? 20 : 1, inside ? 10 : 1, inside ? 20 : 1);
   stormRoot.position.y = inside ? 0.01 : TABLE_Y;
-  pedestal.visible = !inside; scaleLabel.visible = !inside;
+  scaleLabel.visible = !inside;
   scaleLabel.position.y = TABLE_Y + 0.02;
+  M3.pts.material.size = inside ? 0.11 : 0.022; TR.pts.material.size = inside ? 0.2 : 0.035;
+  if (inside && moved) putUserAt(0, TABLE_Z + 6.8);
+  else if (!inside && (moved || applyView.wasInside)) { rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); panels.forEach(q => { if (!q.hidden) q.place(); }); }
+  applyView.wasInside = inside;
 }
 
 /* ---------------------------------------------------------------
@@ -563,12 +586,17 @@ M3.N = M3.NBL + M3.NAL; stormRoot.add(M3.group);
   // isobars
   M3.isobars = new THREE.Group(); G.add(M3.isobars);
   const im = new THREE.LineBasicMaterial({ color: 0x9cc6ff, transparent: true, opacity: 0.55 });
-  for (let P = 965; P <= 1005; P += 5) {
-    const r = VX.rOfP(P) * M3.HS; if (r > RD) continue;
-    const pts = []; for (let i = 0; i <= 128; i++) { const a = i / 128 * 6.2832; pts.push(new THREE.Vector3(Math.cos(a) * r, 0.003, Math.sin(a) * r)); }
-    M3.isobars.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), im));
-    if (P >= 990) { const l = makeLabel(P + ' hPa', { size: 0.028, bg: null, color: '#bcd8ff' }); l.position.set(r * 0.707, 0.01, r * 0.707); M3.isobars.add(l); }
-  }
+  M3.buildIsobars = function (labels) {
+    for (const c of M3.isobars.children.slice()) { M3.isobars.remove(c); if (c.geometry) c.geometry.dispose(); if (c.isSprite) { c.material.map.dispose(); c.material.dispose(); } }
+    M3.isoDP = VX.dP; if (VX.dP < 300) return;
+    for (let P = Math.ceil((VX.pEnv - VX.dP / 100 + 1) / 5) * 5; P <= 1005; P += 5) {
+      const r = VX.rOfP(P) * M3.HS; if (r > RD) continue;
+      const pts = []; for (let i = 0; i <= 128; i++) { const a = i / 128 * 6.2832; pts.push(new THREE.Vector3(Math.cos(a) * r, 0.003, Math.sin(a) * r)); }
+      M3.isobars.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), im));
+      if (labels && P >= 990) { const l = makeLabel(P + ' hPa', { size: 0.028, bg: null, color: '#bcd8ff' }); l.position.set(r * 0.707, 0.01, r * 0.707); M3.isobars.add(l); }
+    }
+  };
+  M3.buildIsobars(true);
   // boundary layer slab, eyewall shell
   M3.slab = new THREE.Mesh(new THREE.CylinderGeometry(RD, RD, VX.h * M3.VS, 96, 1, true),
     new THREE.MeshBasicMaterial({ color: 0x7fb8ff, transparent: true, opacity: 0.12, side: THREE.DoubleSide, depthWrite: false }));
@@ -583,9 +611,10 @@ M3.N = M3.NBL + M3.NAL; stormRoot.add(M3.group);
   pole.position.set(rx, 8e3 * M3.VS, 0); G.add(pole);
   for (const km of [5, 10, 15]) { const l = makeLabel(km + ' km', { size: 0.03, center: [1, 0.5] }); l.position.set(rx - 0.01, km * 1e3 * M3.VS, 0); G.add(l); }
   // parcels
-  M3.x = new Float32Array(N); M3.y = new Float32Array(N); M3.z = new Float32Array(N); M3.u = new Float32Array(N); M3.v = new Float32Array(N);
-  M3.ph = new Int8Array(N); M3.M = new Float32Array(N); M3.r0 = new Float32Array(N); M3.th = new Float32Array(N); M3.zTop = new Float32Array(N);
-  M3.alpha = new Float32Array(N); M3.dying = new Uint8Array(N); M3.rUp = new Float32Array(N); M3.rc = new Float32Array(N);
+  const NA = N + 48;                                // 48 spare slots for released tracers
+  M3.x = new Float32Array(NA); M3.y = new Float32Array(NA); M3.z = new Float32Array(NA); M3.u = new Float32Array(NA); M3.v = new Float32Array(NA);
+  M3.ph = new Int8Array(NA); M3.M = new Float32Array(NA); M3.r0 = new Float32Array(NA); M3.th = new Float32Array(NA); M3.zTop = new Float32Array(NA);
+  M3.alpha = new Float32Array(NA); M3.dying = new Uint8Array(NA); M3.rUp = new Float32Array(NA); M3.rc = new Float32Array(NA);
   M3.trail = new Float32Array(N * M3.TL * 3); M3.tCount = new Uint8Array(N); M3.tHead = 0;
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
@@ -601,6 +630,7 @@ M3.N = M3.NBL + M3.NAL; stormRoot.add(M3.group);
   M3.hl = new THREE.Mesh(new THREE.SphereGeometry(0.014, 16, 10), new THREE.MeshBasicMaterial({ color: 0xffe04a })); G.add(M3.hl);
   M3.hlHalo = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTex, color: 0xffe04a, transparent: true, opacity: 0.5, depthWrite: false }));
   M3.hlHalo.scale.set(0.06, 0.06, 1); M3.hl.add(M3.hlHalo);
+  M3.hlLab = makeLabel('one air parcel, followed', { size: 0.022, center: [0.5, 0], color: '#ffe98a' }); M3.hlLab.position.set(0, 0.03, 0); M3.hl.add(M3.hlLab);
   M3.arrows = {};
   const AC = { vel: 0xffffff, pgf: 0x4aa3ff, cor: 0x6be36b, cen: 0xffb347, fric: 0xff5a5a };
   for (const k in AC) { const a = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), new THREE.Vector3(), 0.1, AC[k], 0.025, 0.016); a.line.material.linewidth = 2; G.add(a); M3.arrows[k] = a; }
@@ -617,10 +647,12 @@ M3.spawn = function (i, initial) {
     return;
   }
   let r = initial ? (60 + Math.random() * 420) * 1e3 : (330 + Math.random() * 170) * 1e3;
+  if (ST.rest) r = initial ? (110 + 420 * Math.sqrt(Math.random())) * 1e3 : (300 + 230 * Math.random()) * 1e3;
   if (i === 0) r = 320e3;
   const a = Math.random() * 6.2832, vg = VX.vg(r);
   let vt = vg, ur = 0;
   if (S.m3.friction) { vt = 0.88 * vg; ur = -0.32 * Math.abs(vg); }
+  if (ST.rest) { vt = 0; ur = 0; }                  // story: air starts at rest relative to the Earth
   M3.ph[i] = 0; M3.z[i] = 450 + Math.random() * 300;
   M3.x[i] = r * Math.cos(a); M3.y[i] = r * Math.sin(a);
   M3.u[i] = ur * Math.cos(a) - vt * Math.sin(a); M3.v[i] = ur * Math.sin(a) + vt * Math.cos(a);
@@ -667,6 +699,10 @@ M3.spawn = function (i, initial) {
     if (r < Rm * (1.3 + 1.0 * Math.pow((z - 700) / 13300, 2))) { i--; continue; }
     add(r, z, (36 + rnd() * 26) * 1e3, 0.5 * vgA(r) / r, 5, 0.45 + 0.5 * zf, 0.8);
   }
+  for (let i = 0; i < 170; i++) {                  // 6: early cluster of thunderstorms (story only), no eye
+    const r = Math.pow(rnd(), 0.7) * 95e3, zf = rnd(), rr = Math.max(r, 30e3);
+    add(r, 800 + zf * 11500, (24 + rnd() * 16) * 1e3, 0.6 * vgA(rr) / rr, 6, 0.4 + 0.6 * zf, 0.9);
+  }
   for (let i = 0; i < 140; i++) {                  // 4: grey rain veil under the eyewall
     const r = Rm * (1.0 + rnd() * 0.55);
     add(r, 150 + rnd() * 700, (16 + rnd() * 10) * 1e3, vgA(r) / r, 4, 0.2, 0.3);
@@ -691,18 +727,19 @@ M3.spawn = function (i, initial) {
     float bandMask(float rr, float th){ float ph = th + uSign*2.7*log(rr) - uSign*uPat;
       return smoothstep(0.25, 0.62, 0.6*cos(2.0*ph) + 0.4*cos(ph + 1.3)) * smoothstep(1.9, 2.8, rr) * (1.0 - smoothstep(10.0, 12.0, rr)); }
     float cutMask(float th){ float d = abs(atan(sin(th + 1.5708), cos(th + 1.5708))); return mix(1.0, smoothstep(0.80, 0.98, d), uCut); }`;
-  const U = { uT: { value: 0 }, uSign: { value: -1 }, uCut: { value: 0 }, uPat: { value: 0 }, uRmL: { value: Rm * HS }, uKeep: { value: 1 },
+  const U = { uT: { value: 0 }, uSign: { value: -1 }, uCut: { value: 0 }, uPat: { value: 0 }, uRmL: { value: Rm * HS }, uKeep: { value: 1 }, uKW: { value: ST.kw.slice() }, uRainW: { value: 1 },
     uSun: { value: ENV.sunDir }, uMap: { value: puffTex }, uClock: { value: 0 } };
   M3.wU = U;
   const mat = new THREE.ShaderMaterial({
     uniforms: U, transparent: true, depthWrite: false,
-    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; attribute vec2 aCol; uniform float uKeep; uniform vec3 uSun;
+    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; attribute vec2 aCol; uniform float uKeep; uniform float uKW[7]; uniform vec3 uSun;
       varying vec2 vUv; varying float vA; varying float vShade; varying float vKind;
       void main(){ float kind = aPar.w, seed = aPar.z, r = aCyl.x;
         float th = aCyl.y + uSign*aPar.y*uT;
         vec3 c = vec3(cos(th)*r, aCyl.z, -sin(th)*r);
         float a = cutMask(th);
         if (kind > 1.5 && kind < 2.5) a *= bandMask(r/uRmL, th);
+        a *= uKW[int(kind + 0.5)];
         if (seed > uKeep) a = 0.0;
         float sc = length(modelMatrix[0].xyz);
         vec4 wp = modelMatrix*vec4(c, 1.0); vec4 mv = viewMatrix*wp;
@@ -736,9 +773,9 @@ M3.spawn = function (i, initial) {
   rg.setAttribute('aCyl', new THREE.BufferAttribute(rc, 3)); rg.setAttribute('aPar', new THREE.BufferAttribute(rp, 4));
   const rmat = new THREE.ShaderMaterial({
     uniforms: U, transparent: true, depthWrite: false,
-    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; uniform float uClock; varying float vA;
+    vertexShader: common + `attribute vec3 aCyl; attribute vec4 aPar; uniform float uClock, uRainW; varying float vA;
       void main(){ float r = aCyl.x, th = aCyl.y + uSign*aPar.x*uT;
-        float a = cutMask(th); if (aPar.z > 0.5) a *= bandMask(r/uRmL, th);
+        float a = cutMask(th)*uRainW; if (aPar.z > 0.5) a *= bandMask(r/uRmL, th);
         float ph = fract(uClock*1.3 + aPar.y), len = 0.032;
         float y = aCyl.z*(1.0 - ph) + len*(1.0 - aPar.w);
         vec3 c = vec3(cos(th)*r, max(y, 0.0), -sin(th)*r);
@@ -749,7 +786,7 @@ M3.spawn = function (i, initial) {
   });
   M3.rain = new THREE.LineSegments(rg, rmat); M3.rain.frustumCulled = false; M3.rain.renderOrder = 2; M3.rain.visible = false; M3.group.add(M3.rain);
 })();
-M3.simT = 0; M3.clock = 0;
+M3.simT = 0; M3.clock = 0; M3.cloudT = 0;
 M3.reset = function () { for (let i = 0; i < M3.N; i++) M3.spawn(i, true); M3.stats.vt.fill(NaN); M3.stats.ur.fill(NaN); plotDirty = true; };
 M3.accel = function (x, y, u, v, fric, out) {
   const r = Math.hypot(x, y), P = VX.pgf(r), s = Math.hypot(u, v), f = fCor();
@@ -824,7 +861,7 @@ M3.update = function (dt, t) {
       }
     } else if (ph === 1) col.setRGB(0.95, 0.97, 1);
     else col.setRGB(0.75, 0.62, 1).multiplyScalar(clamp(1.3 - r / M3.rOut, 0.3, 1));
-    const a = M3.alpha[i];
+    const a = ST.hideMid && i >= M3.NBL ? 0 : M3.alpha[i];
     ca[i * 3] = col.r * a; ca[i * 3 + 1] = col.g * a; ca[i * 3 + 2] = col.b * a;
   }
   if (sp > 0) for (let b = 0; b < 25; b++) if (cnt[b] > 0) {
@@ -854,7 +891,7 @@ M3.update = function (dt, t) {
   M3.trailLines.geometry.attributes.position.needsUpdate = M3.trailLines.geometry.attributes.color.needsUpdate = true;
   // tracked parcel 0 and its forces
   M3.hl.position.set(pa[0], pa[1] + 0.004, pa[2]);
-  M3.hl.visible = M3.alpha[0] > 0.2;
+  M3.hl.visible = M3.alpha[0] > 0.2 && M3.pts.visible;
   const showF = S.m3.forces && (M3.ph[0] === 0 || M3.ph[0] === 3) && M3.alpha[0] > 0.5;
   for (const k in M3.arrows) M3.arrows[k].visible = showF;
   if (showF) {
@@ -880,8 +917,11 @@ M3.update = function (dt, t) {
   disc.material.uniforms.uT.value = t;
   // realistic layers
   M3.simT += simDt; if (sp > 0) M3.clock += dt;
-  const sg = Math.sign(fCor() || 1), U = M3.wU;
-  U.uT.value = M3.simT; U.uPat.value = M3.simT * 1.5e-5; U.uSign.value = sg; U.uClock.value = M3.clock;
+  M3.cloudT += simDt * ST.spin;
+  const sg = hemiSign(), U = M3.wU, kl = Math.min(1, dt * 0.9);
+  U.uT.value = M3.cloudT; U.uPat.value = M3.cloudT * 1.5e-5; U.uSign.value = sg; U.uClock.value = M3.clock;
+  for (let k = 0; k < 7; k++) U.uKW.value[k] += (ST.kw[k] - U.uKW.value[k]) * kl;
+  U.uRainW.value += (ST.rain - U.uRainW.value) * kl;
   U.uCut.value += ((S.m3.cut ? 1 : 0) - U.uCut.value) * Math.min(1, dt * 4);
   U.uKeep.value = S.m3.light ? 0.55 : 1;
   if (M3.clouds.visible) {
@@ -889,7 +929,8 @@ M3.update = function (dt, t) {
     const want = cp.y > sp2.y + 8000 * M3.VS * stormRoot.scale.y ? M3.cloudGeoUp : M3.cloudGeoDown;
     if (M3.clouds.geometry !== want) M3.clouds.geometry = want;
   }
-  const du = disc.material.uniforms; du.uSign.value = sg; du.uF.value = Math.abs(fCor()); du.uHSinv.value = 1 / M3.HS;
+  const du = disc.material.uniforms; du.uSign.value = sg; du.uF.value = Math.abs(fCor()); du.uHSinv.value = 1 / M3.HS; du.uDPB.value = VX.dP * VX.B / VX.rho;
+  TR.update(dt, simDt);
 };
 
 /* =====================================================================
@@ -911,7 +952,8 @@ class Panel {
     this.widgets = []; this.build = o.build; this.dirty = true; this.hover = null; this.titleH = 66;
     panels.push(this);
   }
-  place() { this.obj.position.set(...this.home); this.faceViewer(); }
+  place() { const v = new THREE.Vector3(...this.home); rig.updateMatrixWorld(); rig.localToWorld(v); this.obj.position.copy(v); this.faceViewer(); }
+  setHidden(h) { if (this.hidden === h) return; this.hidden = h; this.obj.visible = !h; if (h) this.obj.position.set(0, -50, 0); else { this.place(); this.dirty = true; } }
   faceViewer() { const c = new THREE.Vector3(); camEl.object3D.getWorldPosition(c); this.obj.lookAt(c); }
   redraw() {
     const ctx = this.ctx, k = this.k;
@@ -1028,6 +1070,7 @@ const MODFIRST = { 0: 0, 1: 1, 2: 5, 3: 9 };
 /* ---------------- guide panel ---------------- */
 const guide = new Panel({ name: 'guide', title: 'Guide · How a cyclone works', w: 0.56, h: 0.6, ppm: 1600, pos: [0.92, 1.66, -0.85],
   build(p) {
+    if (S.mode === 'story') return storyWidgets(p);
     const W = [], st = STEPS[S.step], DW = p.DW, DH = p.DH;
     const tabs = [[0, 'Start'], [1, '1 Fuel'], [2, '2 Spin'], [3, '3 Inflow']];
     const curTab = S.step === 0 ? 0 : st.mod;
@@ -1061,7 +1104,7 @@ const guide = new Panel({ name: 'guide', title: 'Guide · How a cyclone works', 
   } });
 
 /* ---------------- controls panel ---------------- */
-const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.7, ppm: 1600, pos: [-0.92, 1.6, -0.85],
+const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.74, ppm: 1600, pos: [-0.92, 1.58, -0.85],
   build(p) {
     const W = []; let y = 86; const X = 30, Wd = 840;
     W.push(...seg('run', X, y, Wd, 58, [['pause', S.paused ? '▶  Play' : '❚❚  Pause'], ['reset', '↻  Reset']], null, v => { if (v === 'pause') S.paused = !S.paused; else resetModule(); markAll(); }));
@@ -1069,6 +1112,47 @@ const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.7
     W.push(slider('speed', X, y, Wd, 'Speed', 0.25, 3, 0.25, () => S.speed, v => { S.speed = v; }, v => v.toFixed(2) + '×'));
     y += 78;
     const head = t => { W.push({ id: 'h' + y, type: 'text', x: X, y, w: Wd, text: t, size: 26, weight: 700, color: C.acc }); y += 46; };
+    const viewRow = () => {
+      const ins = S.view === 'inside';
+      W.push(...seg('view', X, y, ins ? 560 : Wd, 56, [['table', 'Table top'], ['inside', 'Walk-in size']], S.view, v => { S.view = v; applyView(true); }, 25));
+      if (ins) W.push({ id: 'eye', type: 'button', x: X + 580, y, w: 260, h: 56, label: 'Go to the eye', fs: 24, click: () => putUserAt(0, TABLE_Z) });
+      y += 68;
+    };
+    const bottom = () => {
+      const by = p.DH - 80, bw = 272;
+      W.push({ id: 'mStory', type: 'button', x: X, y: by, w: bw, h: 54, label: '◀  Story', fs: 24, click: () => setMode('story') });
+      if (S.mode === 'deep') W.push({ id: 'mExp', type: 'button', x: X + 284, y: by, w: bw, h: 54, label: 'The full storm', fs: 24, click: () => setMode('explore') });
+      else W.push({ id: 'mDeep', type: 'button', x: X + 284, y: by, w: bw, h: 54, label: 'Go deeper', fs: 24, click: () => setMode('deep') });
+      W.push({ id: 'home', type: 'button', x: X + 568, y: by, w: bw, h: 54, label: 'Bring panels here', fs: 24, click: () => panels.forEach(q => { if (!q.hidden) q.place(); }) });
+    };
+    if (S.mode === 'explore') {
+      head('The storm');
+      W.push(...seg('real', X, y, Wd, 56, [[false, 'Diagram'], [true, 'Realistic (cloud, rain, sea)']], S.m3.real, v => { S.m3.real = v; }, 25));
+      y += 68;
+      if (S.m3.real) {
+        W.push(...seg('cut', X, y, 410, 56, [[false, 'Clouds: full'], [true, 'Cut-away']], S.m3.cut, v => { S.m3.cut = v; }, 23));
+        W.push(...seg('light', X + 430, y, 410, 56, [[false, 'Detail: full'], [true, 'Light']], S.m3.light, v => { S.m3.light = v; }, 23));
+        y += 68;
+      }
+      viewRow();
+      W.push(...seg('fric', X, y, Wd, 56, [[false, 'Friction off'], [true, 'Friction on']], S.m3.friction, v => { S.m3.friction = v; }));
+      y += 100; W.push(slider('drag', X, y, Wd, 'Surface drag', 1, 6, 0.5, () => S.m3.drag, v => { S.m3.drag = v; }, v => '×' + v.toFixed(1), [[1, 'sea'], [4, 'land']]));
+      y += 76;
+      W.push(...seg('forces', X, y, 410, 56, [[true, 'Forces'], [false, 'No forces']], S.m3.forces, v => { S.m3.forces = v; }, 24));
+      W.push(...seg('iso', X + 430, y, 410, 56, [[true, 'Isobars'], [false, 'None']], S.m3.isobars, v => { S.m3.isobars = v; }, 24));
+      y += 68;
+      W.push(...seg('hemi', X, y, Wd, 56, [['S', 'Southern Hemisphere'], ['N', 'Northern']], S.hemi, v => { S.hemi = v; resetModule(); TR.clear(); }, 25));
+      y += 72;
+      W.push({ id: 'trh', type: 'text', x: X, y, w: 560, text: 'Tracers: point at the sea and pull the trigger (computer: double-click) to release air and follow it.', size: 22, color: C.tryc });
+      W.push({ id: 'trc', type: 'button', x: X + 580, y: y + 12, w: 260, h: 56, label: 'Clear tracers', fs: 24, click: () => TR.clear() });
+      y += 100;
+      W.push({ id: 'lab4', type: 'text', x: X, y, w: Wd, text: 'Ocean below the storm (warm layer)', size: 24, color: C.dim }); y += 36;
+      W.push(...seg('ocean', X, y, Wd, 56, [['off', 'Hidden'], ['shallow', 'Shallow, 30 m'], ['deep', 'Deep, 100 m']], S.m3.ocean, v => { S.m3.ocean = v; if (v !== 'off') OC.set(v === 'deep' ? 100 : 30, true); }, 24));
+      y += 76;
+      W.push({ id: 'data', type: 'button', x: X, y, w: Wd, h: 56, label: S.showData ? 'Hide the data panel' : 'Show the data panel', on: S.showData, fs: 25, click: () => { S.showData = !S.showData; plot.setHidden(!S.showData); } });
+      bottom();
+      return W;
+    }
     if (S.mod === 1) {
       head('Part 1 · Fuel');
       y += 26; W.push(slider('sst', X, y, Wd, 'Sea temperature', 20, 32, 0.5, () => S.m1.SST, v => { S.m1.SST = v; M1.recompute(); }, v => v.toFixed(1) + ' °C', [[26, '26']]));
@@ -1110,12 +1194,8 @@ const controls = new Panel({ name: 'controls', title: 'Controls', w: 0.5, h: 0.7
         y += 68;
       }
     }
-    if (S.mod !== 1) {
-      W.push({ id: 'lab3', type: 'text', x: X, y, w: Wd, text: 'Size', size: 24, color: C.dim }); y += 36;
-      W.push(...seg('view', X, y, Wd, 56, [['table', 'Table top'], ['inside', 'Stand inside (5×)']], S.view, v => { S.view = v; applyView(); }));
-      y += 70;
-    }
-    W.push({ id: 'home', type: 'button', x: X, y: p.DH - 80, w: Wd, h: 54, label: 'Put panels back · recentre me', fs: 24, click: () => { rig.position.set(0, 0, 0); rig.rotation.set(0, 0, 0); panels.forEach(q => q.place()); } });
+    if (S.mod === 3) { W.push({ id: 'lab3', type: 'text', x: X, y, w: Wd, text: 'Size', size: 24, color: C.dim }); y += 36; viewRow(); }
+    bottom();
     return W;
   } });
 
@@ -1253,6 +1333,7 @@ function showModule() {
   M2.group.visible = S.mod === 2; globe.visible = S.mod === 2;
   M3.group.visible = S.mod === 3;
   scaleLabel.userData.set(S.mod === 2 ? 'Disc radius 800 km (rings every 100 km)' : 'Disc radius 550 km · heights stretched about 22×');
+  if (S.mod !== 3) S.view = 'table';
   applyView();
 }
 function goStep(i) {
@@ -1264,19 +1345,347 @@ function goStep(i) {
   if (S.mod === 1) M1.reset(); else if (S.mod === 2) M2.reset(); else M3.reset();
   void prev; markAll();
 }
-function applyIsobars() {
-  const real = S.mod === 3 && S.m3.real;
-  M3.isobars.visible = S.m3.isobars; M3.eyewall.visible = S.m3.circuit && !real;
+/* =====================================================================
+   OCEAN SLICE under the table: a one-dimensional mixed layer at each radius.
+   Start: warm layer of depth h0 at 29 C, a 0.5 C step at its base, then 5 C per 100 m colder with depth.
+   Wind stirring deepens the layer (Kraus-Turner): dh/dt = 2 m u*^3 / (g alpha dT h), m = 1.25, for 24 hours of the mature
+   storm's near-surface wind. The layer temperature is the average of the water mixed into it (no heat lost to the air,
+   no upwelling, no currents), so this gives the size and pattern of the cooling, not a forecast.
+   ===================================================================== */
+const OC = { T0: 29, d: 0.5, G: 0.05, h0: 30, prog: 0, target: 0, hF: new Float32Array(29), depth: 200, H: 0.40, drawnProg: -1 };
+function tcolJS(T, out) {
+  const t = clamp((T - 20) / 9.5, 0, 1), ss = (a, b, x) => { const u = clamp((x - a) / (b - a), 0, 1); return u * u * (3 - 2 * u); };
+  let r = lerp(0.10, 0.20, ss(0, 0.5, t)), g2 = lerp(0.22, 0.70, ss(0, 0.5, t)), b = lerp(0.62, 0.75, ss(0, 0.5, t));
+  let u = ss(0.5, 0.8, t); r = lerp(r, 0.98, u); g2 = lerp(g2, 0.80, u); b = lerp(b, 0.35, u);
+  u = ss(0.8, 1, t); out[0] = lerp(r, 0.93, u) * 255; out[1] = lerp(g2, 0.36, u) * 255; out[2] = lerp(b, 0.20, u) * 255;
+}
+OC.cool = (h, h0) => h <= h0 ? 0 : (OC.d * (h - h0) + OC.G * (h - h0) * (h - h0) / 2) / h;
+OC.compute = function () {
+  const ga = g * 3e-4, f = 2 * OMEGA * Math.sin(15 * Math.PI / 180), h0 = OC.h0;
+  for (let i = 0; i < 29; i++) {
+    const r = Math.max(i * 20e3, 4e3), a = Math.pow(VX.Rm / r, VX.B), P = 5000 * VX.B / VX.rho * a / r * Math.exp(-a);
+    const U = 0.8 * (Math.sqrt(r * P + (r * f / 2) ** 2) - r * f / 2);
+    const Cd = Math.min(1e-3 * (0.8 + 0.065 * U), 2.4e-3), us3 = Math.pow(1.2 * Cd * U * U / 1025, 1.5);
+    let h = h0 + 1;
+    for (let k = 0; k < 1440 && h < 195; k++) { const dT = -OC.cool(h, h0) + OC.d + OC.G * (h - h0); h += 2 * 1.25 * us3 / (ga * dT * h) * 60; }
+    OC.hF[i] = Math.min(h, 195);
+  }
+  for (let pass = 0; pass < 2; pass++) { let prev = OC.hF[0]; for (let i = 1; i < 28; i++) { const c = OC.hF[i]; OC.hF[i] = 0.25 * prev + 0.5 * c + 0.25 * OC.hF[i + 1]; prev = c; } }
+};
+OC.hAt = function (rkm) { const x = clamp(rkm / 20, 0, 27.999), i = Math.floor(x), fr = x - i; return OC.h0 + (OC.hF[i] * (1 - fr) + OC.hF[i + 1] * fr - OC.h0) * OC.ease(); };
+OC.ease = () => { const p = OC.prog; return p * p * (3 - 2 * p); };
+OC.maxCool = function () { let m = 0; for (let k = 0; k <= 55; k++) m = Math.max(m, OC.cool(OC.hAt(k * 10), OC.h0)); return m; };
+OC.set = function (h0, mix) { OC.h0 = h0; OC.compute(); OC.prog = 0; OC.target = mix ? 1 : 0; OC.drawnProg = -1; };
+{
+  const G = OC.group = new THREE.Group(); table.add(G);
+  const cv = OC.canvas = document.createElement('canvas'); cv.width = 256; cv.height = 100; OC.ctx = cv.getContext('2d'); OC.img = OC.ctx.createImageData(256, 100);
+  OC.tex = canvasTex(cv); OC.tex.magFilter = THREE.LinearFilter;
+  const mat = new THREE.MeshBasicMaterial({ map: OC.tex, side: THREE.DoubleSide, toneMapped: false });
+  const HW = 0.873, yMid = TABLE_Y - OC.H / 2;                                  // the open wedge faces the viewer (+z), half-width 50 degrees
+  const wall = new THREE.CylinderGeometry(RD, RD, OC.H, 96, 1, true, HW, Math.PI * 2 - 2 * HW);
+  const uv = wall.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setX(i, 0.995);
+  const wm = new THREE.Mesh(wall, mat); wm.position.y = yMid; G.add(wm);
+  for (const sgn of [-1, 1]) {
+    const dx = Math.sin(sgn * HW), dz = Math.cos(sgn * HW);
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(RD, OC.H), mat);
+    face.position.set(dx * RD / 2, yMid, dz * RD / 2); face.rotation.y = Math.atan2(-dz, dx); G.add(face);
+    for (const [m, txt] of [[0, '0 m'], [100, '100 m'], [200, '200 m']]) {
+      if (sgn < 0) continue;
+      const l = makeLabel(txt, { size: 0.026, center: [0, 0.5], bg: null, color: '#d6e6ff' }); l.position.set(dx * (RD + 0.02), TABLE_Y - m / OC.depth * OC.H, dz * (RD + 0.02)); G.add(l);
+    }
+  }
+  const base = new THREE.Mesh(new THREE.CylinderGeometry(RD + 0.03, RD * 0.7, TABLE_Y - OC.H - 0.01, 64, 1), new THREE.MeshStandardMaterial({ color: 0x1b2638, roughness: 0.8, metalness: 0.1 }));
+  base.position.y = (TABLE_Y - OC.H - 0.01) / 2; G.add(base);
+  const floorCap = new THREE.Mesh(new THREE.CircleGeometry(RD, 64), new THREE.MeshBasicMaterial({ color: 0x0a1626 })); floorCap.rotation.x = -Math.PI / 2; floorCap.position.y = TABLE_Y - OC.H; G.add(floorCap);
+  OC.labWarm = makeLabel('warm surface layer', { size: 0.03, center: [0.5, 0.5], color: '#ffe0b0' }); G.add(OC.labWarm);
+  OC.labCold = makeLabel('colder water below', { size: 0.03, center: [0.5, 0.5], color: '#bcd8ff' }); G.add(OC.labCold);
+  const d1 = [Math.sin(HW), Math.cos(HW)];
+  OC.labWarm.position.set(d1[0] * RD * 0.72 + 0.05, TABLE_Y - 0.02, d1[1] * RD * 0.72 + 0.05);
+  OC.labCold.position.set(d1[0] * RD * 0.72 + 0.05, TABLE_Y - 0.30, d1[1] * RD * 0.72 + 0.05);
+  OC.compute();
+}
+OC.draw = function () {
+  const d = OC.img.data, c = [0, 0, 0], h0 = OC.h0;
+  for (let x = 0; x < 256; x++) {
+    const h = OC.hAt(x / 255 * 550), Tml = OC.T0 - OC.cool(h, h0);
+    for (let y = 0; y < 100; y++) {
+      const z = (y + 0.5) * 2, T = z < h ? Tml : (z < h0 ? OC.T0 : OC.T0 - OC.d - OC.G * (z - h0));
+      tcolJS(T, c); const o = (y * 256 + x) * 4; d[o] = c[0]; d[o + 1] = c[1]; d[o + 2] = c[2]; d[o + 3] = 255;
+    }
+  }
+  OC.ctx.putImageData(OC.img, 0, 0); OC.tex.needsUpdate = true; OC.drawnProg = OC.prog;
+};
+OC.update = function (dt) {
+  if (!S.paused) OC.prog = clamp(OC.prog + Math.sign(OC.target - OC.prog) * dt / 9, 0, 1);
+  if (OC.group.visible && Math.abs(OC.prog - OC.drawnProg) > 0.012 || OC.drawnProg < 0) { OC.draw(); if (S.mode === 'story') guide.dirty = true; }
+};
+
+/* =====================================================================
+   TRACERS: air released by the viewer, followed with the same equations as the other parcels
+   ===================================================================== */
+const TR = { n: 48, PL: 900, base: M3.N, next: 0, rel: 0, t: 0, state: new Uint8Array(48), cnt: new Uint16Array(48), lines: [],
+  cols: [0xff5ad6, 0x9dff5a, 0xffa23a, 0x5ae6ff, 0xffffff, 0xff6a6a] };
+{
+  const pg = new THREE.BufferGeometry();
+  pg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TR.n * 3), 3)); pg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(TR.n * 3), 3));
+  TR.pts = new THREE.Points(pg, new THREE.PointsMaterial({ size: 0.035, map: dotTex, vertexColors: true, transparent: true, depthWrite: false }));
+  TR.pts.frustumCulled = false; TR.pts.renderOrder = 4; M3.group.add(TR.pts);
+  for (let k = 0; k < TR.n; k++) {
+    const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TR.PL * 3), 3)); lg.setDrawRange(0, 0);
+    const ln = new THREE.Line(lg, new THREE.LineBasicMaterial({ color: 0xffffff })); ln.frustumCulled = false; ln.renderOrder = 4; M3.group.add(ln); TR.lines.push(ln);
+  }
+  TR.cursor = new THREE.Mesh(new THREE.RingGeometry(0.018, 0.024, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.8, side: THREE.DoubleSide }));
+  TR.cursor.rotation.x = -Math.PI / 2; TR.cursor.visible = false; M3.group.add(TR.cursor);
+}
+TR.clear = function () { TR.state.fill(0); TR.cnt.fill(0); for (const l of TR.lines) l.geometry.setDrawRange(0, 0); const c = TR.pts.geometry.attributes.color.array; c.fill(0); TR.pts.geometry.attributes.color.needsUpdate = true; };
+TR.release = function (xm, ym) {                     // position in metres from the storm centre
+  const col = new THREE.Color(TR.cols[TR.rel++ % TR.cols.length]);
+  for (let q = 0; q < 8; q++) {
+    const k = TR.next; TR.next = (TR.next + 1) % TR.n; const j = TR.base + k;
+    const x = xm + Math.cos(q * 0.785) * 14e3, y = ym + Math.sin(q * 0.785) * 14e3, r = Math.max(Math.hypot(x, y), 5e3), a = Math.atan2(y, x), vg = VX.vg(r);
+    const vt = S.m3.friction ? 0.88 * vg : vg, ur = S.m3.friction ? -0.32 * Math.abs(vg) : 0;
+    M3.x[j] = x; M3.y[j] = y; M3.z[j] = 500; M3.ph[j] = 0; M3.dying[j] = 0; M3.alpha[j] = 1;
+    M3.u[j] = ur * Math.cos(a) - vt * Math.sin(a); M3.v[j] = ur * Math.sin(a) + vt * Math.cos(a);
+    M3.rUp[j] = VX.Rm * (1.1 + Math.random() * 0.35);
+    TR.state[k] = 1; TR.cnt[k] = 0; TR.lines[k].material.color.copy(col); TR.lines[k].geometry.setDrawRange(0, 0);
+    TR.pts.geometry.attributes.color.array.set([col.r, col.g, col.b], k * 3);
+  }
+  TR.pts.geometry.attributes.color.needsUpdate = true;
+};
+TR.update = function (dt, simDt) {
+  const pa = TR.pts.geometry.attributes.position.array; TR.t -= dt; const sample = TR.t <= 0 && simDt > 0; if (sample) TR.t = 0.1;
+  const n = Math.max(1, Math.ceil(simDt / 60)), h = simDt / n;
+  for (let k = 0; k < TR.n; k++) {
+    if (!TR.state[k]) { pa[k * 3 + 1] = -99; continue; }
+    const j = TR.base + k;
+    if (TR.state[k] === 1 && simDt > 0) { for (let q = 0; q < n; q++) M3.step(j, h); if (M3.dying[j]) TR.state[k] = 2; }
+    const X = M3.x[j] * M3.HS, Y = M3.z[j] * M3.VS + 0.005, Z = -M3.y[j] * M3.HS;
+    pa[k * 3] = X; pa[k * 3 + 1] = Y; pa[k * 3 + 2] = Z;
+    if (sample && TR.state[k] === 1 && TR.cnt[k] < TR.PL) { const g2 = TR.lines[k].geometry; g2.attributes.position.array.set([X, Y, Z], TR.cnt[k] * 3); TR.cnt[k]++; g2.setDrawRange(0, TR.cnt[k]); g2.attributes.position.needsUpdate = true; }
+  }
+  TR.pts.geometry.attributes.position.needsUpdate = true;
+};
+function seaPoint(ray) {                             // where a pointer ray meets the sea, in metres from the storm centre
+  const wp = new THREE.Vector3(); stormRoot.getWorldPosition(wp);
+  const hit = ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -wp.y), new THREE.Vector3()); if (!hit) return null;
+  stormRoot.worldToLocal(hit); const xm = hit.x / M3.HS, ym = -hit.z / M3.HS;
+  return Math.hypot(xm, ym) < 535e3 ? { xm, ym, lx: hit.x, lz: hit.z } : null;
+}
+const tracerOK = () => S.mod === 3 && S.mode !== 'story';
+
+/* =====================================================================
+   STORY: a short, skippable build-up on one scene, with one panel
+   ===================================================================== */
+const SG = new THREE.Group(); stormRoot.add(SG);
+const SV = { n: 520, nu: 70, ns: 24 };
+{
+  // vapour leaving the sea: brighter where the wind is stronger
+  const n = SV.n; SV.vr = new Float32Array(n); SV.vth = new Float32Array(n); SV.vph = new Float32Array(n);
+  for (let i = 0; i < n; i++) { SV.vr[i] = Math.sqrt(Math.random()) * 530e3; SV.vth[i] = Math.random() * 6.2832; SV.vph[i] = Math.random(); }
+  const g1 = new THREE.BufferGeometry(); g1.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3)); g1.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  SV.vap = new THREE.Points(g1, new THREE.PointsMaterial({ size: 0.02, map: dotTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  SV.vap.frustumCulled = false; SG.add(SV.vap);
+  // rising air in the early cluster, and sinking air in the eye
+  const m = SV.nu + SV.ns; SV.ur = new Float32Array(m); SV.uth = new Float32Array(m); SV.uph = new Float32Array(m);
+  for (let i = 0; i < m; i++) { SV.ur[i] = Math.sqrt(Math.random()) * (i < SV.nu ? 62e3 : 20e3); SV.uth[i] = Math.random() * 6.2832; SV.uph[i] = Math.random(); }
+  const g2 = new THREE.BufferGeometry(); g2.setAttribute('position', new THREE.BufferAttribute(new Float32Array(m * 3), 3)); g2.setAttribute('color', new THREE.BufferAttribute(new Float32Array(m * 3), 3));
+  SV.up = new THREE.Points(g2, new THREE.PointsMaterial({ size: 0.028, map: dotTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  SV.up.frustumCulled = false; SV.up.renderOrder = 4; SG.add(SV.up);
+  // glow where condensation releases heat
+  SV.heat = [];
+  for (let k = 0; k < 5; k++) {
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: dotTex, color: 0xff7a2a, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending }));
+    sp.position.set(0, (2.5 + k * 2.2) * 1e3 * M3.VS, 0); sp.scale.set(0.34, 0.2, 1); sp.renderOrder = 4; SG.add(sp); SV.heat.push(sp);
+  }
+  // labels in the scene
+  SV.L = {};
+  const mk = (key, txt, x, y, z, color) => { const l = makeLabel(txt, { size: 0.034, center: [0.5, 0.5], color }); l.position.set(x, y, z); l.visible = false; SG.add(l); SV.L[key] = l; };
+  mk('vap', 'water vapour leaving the sea', 0.42, 0.13, 0.62, '#c9f1ff');
+  mk('heat', 'condensation releases heat', 0.0, 0.50, 0.30, '#ffc9a0');
+  mk('lift', 'moist air lifted', 0.30, 0.16, 0.30, '#ffffff');
+  mk('low', 'LOW pressure', 0.0, 0.10, 0.22, '#bcd8ff');
+  mk('inflow', 'air flows in', 0.55, 0.09, 0.52, '#ffffff');
+  mk('spin', "deflected by the Earth's rotation", 0.50, 0.10, 0.55, '#ffffff');
+  mk('evap', 'stronger wind, more evaporation', 0.36, 0.10, 0.50, '#c9f1ff');
+  mk('eye', 'eye: air sinks, sky clears', 0.0, 0.78, 0.12, '#ffffff');
+  mk('eyewall', 'eyewall: air rises', 0.24, 0.36, 0.36, '#ffffff');
+  mk('outflow', 'outflow', -0.62, 0.74, 0.20, '#e2d6ff');
+  mk('mix', 'wind stirs cold water up', 0.0, 0.10, 0.45, '#bcd8ff');
+}
+SV.update = function (dt, t) {
+  const run = S.paused ? 0 : 1, HS = M3.HS, VS = M3.VS, f = Math.abs(fCor());
+  // vapour
+  let pa = SV.vap.geometry.attributes.position.array, ca = SV.vap.geometry.attributes.color.array;
+  for (let i = 0; i < SV.n; i++) {
+    const r = SV.vr[i]; let U = 0;
+    if (VX.dP > 100) { const rr = Math.max(r, 4e3), a = Math.pow(VX.Rm / rr, VX.B), P = VX.dP * VX.B / VX.rho * a / rr * Math.exp(-a); U = 0.8 * (Math.sqrt(rr * P + (rr * f / 2) ** 2) - rr * f / 2); }
+    SV.vph[i] += dt * run * (0.25 + U / 60); if (SV.vph[i] > 1) { SV.vph[i] -= 1; SV.vth[i] = Math.random() * 6.2832; }
+    const ph = SV.vph[i], b = ST.vap * (0.3 + 0.7 * clamp(U / 30, 0, 1)) * Math.sin(ph * Math.PI);
+    pa[i * 3] = Math.cos(SV.vth[i]) * r * HS; pa[i * 3 + 1] = (50 + ph * 1300) * VS + 0.003; pa[i * 3 + 2] = -Math.sin(SV.vth[i]) * r * HS;
+    ca[i * 3] = 0.55 * b; ca[i * 3 + 1] = 0.9 * b; ca[i * 3 + 2] = b;
+  }
+  SV.vap.geometry.attributes.position.needsUpdate = SV.vap.geometry.attributes.color.needsUpdate = true;
+  // rising and sinking air
+  pa = SV.up.geometry.attributes.position.array; ca = SV.up.geometry.attributes.color.array;
+  for (let i = 0; i < SV.nu + SV.ns; i++) {
+    const rising = i < SV.nu; SV.uph[i] += dt * run * (rising ? 0.28 : 0.09); if (SV.uph[i] > 1) SV.uph[i] -= 1;
+    const ph = SV.uph[i], z = rising ? 600 + ph * 11500 : 11500 - ph * 10000, w = (rising ? ST.up : ST.sink) * Math.sin(ph * Math.PI);
+    pa[i * 3] = Math.cos(SV.uth[i]) * SV.ur[i] * HS; pa[i * 3 + 1] = z * VS; pa[i * 3 + 2] = -Math.sin(SV.uth[i]) * SV.ur[i] * HS;
+    if (rising) { ca[i * 3] = w; ca[i * 3 + 1] = w * (0.55 + 0.45 * ph); ca[i * 3 + 2] = w * (0.3 + 0.7 * ph); } else { ca[i * 3] = 0.5 * w; ca[i * 3 + 1] = 0.75 * w; ca[i * 3 + 2] = w; }
+  }
+  SV.up.geometry.attributes.position.needsUpdate = SV.up.geometry.attributes.color.needsUpdate = true;
+  for (let k = 0; k < 5; k++) { const m = SV.heat[k].material; m.opacity += (ST.heat * (0.28 + 0.08 * Math.sin(t * 2 + k)) - m.opacity) * Math.min(1, dt * 2); }
+  for (const key in SV.L) SV.L[key].visible = ST.labels.includes(key);
+  // the storm's strength follows the story
+  if (Math.abs(ST.dP - VX.dP) > 1) {
+    const mx = ST.dPRate * dt * (ST.dPRate > 1000 ? 1 : run); VX.dP += clamp(ST.dP - VX.dP, -mx, mx);
+    if (Math.abs(VX.dP - M3.isoDP) > 150 || Math.abs(ST.dP - VX.dP) <= 1) M3.buildIsobars(false);
+    if (ST.i === 5) guide.dirty = true;
+  }
+};
+const KW_FULL = [1, 1, 1, 1, 1, 1, 0];
+const STORY = [
+  { title: 'How a tropical cyclone forms',
+    text: () => "A tropical cyclone is a heat engine. It turns warmth stored in the upper ocean into wind.\nThis short story builds one in seven steps, from a calm, warm sea to the storm on the table.\nUnder the table is a slice through the top 200 m of the ocean. It matters at the end.",
+    look: 'Press Start. Or skip straight to the full storm (top right).',
+    set: { kw: KW_FULL, rain: 1, dP: 5000, spin: 1, parcels: true, cut: false, speed: 0.5 } },
+  { title: '1  A warm sea loads the air with vapour',
+    text: () => "Cyclones form only over warm tropical seas, about 26.5°C or more. Warm water evaporates quickly, and the vapour carries hidden energy with it: the heat that went into evaporating the water (latent heat).\nThe slice under the table shows the warm surface layer sitting on colder water.",
+    look: 'Look for the pale dots: water vapour leaving the sea.',
+    set: { kw: [0, 0, 0, 1, 0, 0, 0], dP: 0, vap: 1, temp: 0.6, labels: ['vap'] } },
+  { title: '2  Rising air makes cloud, and heat',
+    text: () => "Warm water is not enough: most tropical seas are warm, yet cyclones are rare. It takes a weather disturbance, such as a cluster of thunderstorms, to lift the moist air.\nAs the air rises it cools and the vapour condenses into cloud. That releases the hidden heat, which keeps the air warmer and lighter than its surroundings, so it goes on rising.",
+    look: 'The orange glow marks where heat is released inside the cloud.',
+    set: { kw: [0, 0, 0, 1, 0, 0, 1], dP: 0, vap: 1, up: 1, heat: 1, labels: ['heat', 'lift'] } },
+  { title: '3  Pressure falls and air flows in',
+    text: () => "The column of warmed air is lighter, so the pressure at the sea surface drops. Air near the surface flows towards the low pressure, carrying more vapour with it.\nOn a planet that did not rotate, the air would flow straight in and fill the low. The story would end here.",
+    look: 'Rings are lines of equal pressure. The moving dots are air near the sea surface.',
+    set: { kw: [0, 0, 0, 1, 0, 0, 1], dP: 1500, noRot: true, rest: true, hideMid: true, parcels: true, iso: true, vap: 0.6, heat: 0.6, labels: ['low', 'inflow'], reset: true, speed: 1 } },
+  { title: "4  The Earth's rotation turns inflow into spin",
+    text: () => `The Earth rotates, so air moving towards the centre is deflected ${S.hemi === 'S' ? 'to the left (Southern Hemisphere)' : 'to the right (Northern Hemisphere)'}. Instead of filling the low it circles it, ${S.hemi === 'S' ? 'clockwise' : 'anticlockwise'}, faster and faster as it closes in, like a skater pulling in their arms.\nThe deflection vanishes at the equator, which is why cyclones do not form within about 5° of it.`,
+    look: 'The yellow dot is one parcel of air being followed.',
+    set: { kw: [0, 0, 0.5, 1, 0, 0, 1], dP: 2200, rest: true, hideMid: true, parcels: true, iso: true, spin: 0.5, vap: 0.6, heat: 0.6, labels: ['spin'], reset: true, speed: 1 } },
+  { title: '5  The storm feeds itself',
+    text: () => "This step separates a cyclone from a thunderstorm. Stronger wind evaporates more water. More vapour means more heat released in the cloud, lower pressure, and stronger wind again.",
+    look: 'The vapour dots brighten where the wind is strongest. Watch the storm deepen.',
+    set: { kw: [0, 0.6, 1, 1, 0.5, 0.8, 1], rain: 0.6, dP: 5000, dPRate: 260, parcels: true, iso: true, spin: 1, vap: 1, heat: 0.8, labels: ['evap'] } },
+  { title: '6  The eye',
+    text: () => "In a strong storm the air spins too fast to reach the centre. It turns upward in a ring of towering cloud, the eyewall, where the fiercest winds are. At the top it spreads outward as a sheet of cloud.\nIn the middle, air sinks gently and warms, so the cloud evaporates. That is the calm, clear eye.",
+    look: 'A slice of cloud is cut away so you can see inside.',
+    set: { kw: KW_FULL, rain: 1, dP: 5000, parcels: true, sink: 1, vap: 0.5, labels: ['eye', 'eyewall', 'outflow'] } },
+  { title: '7  The ocean puts on the brake',
+    text: () => "The wind stirs the sea and mixes cold water up from below. The surface cools, evaporation drops and the engine loses power. A cooling of only 2 to 3°C under the eyewall can remove most of the storm's energy supply.\nWhere the warm layer is deep, the cold water is out of reach and the storm keeps its strength. So the heat stored in the upper ocean matters, not just the surface temperature.",
+    look: 'Try a shallow and a deep warm layer, and compare the cooling.',
+    set: { kw: KW_FULL, rain: 1, dP: 5000, parcels: true, sink: 1, vap: 0.4, temp: 0.75, mix: true, labels: ['mix'] } }
+];
+function goStory(i) {
+  const prev = { noRot: S.noRot, rest: ST.rest };
+  const st = STORY[i].set; ST.i = i;
+  Object.assign(ST, { kw: KW_FULL, rain: 0, spin: 0, rest: false, hideMid: false, parcels: false, iso: false, vap: 0, up: 0, sink: 0, heat: 0, dP: 5000, dPRate: 3000, temp: 0, labels: [] });
+  for (const k of ['kw', 'rain', 'spin', 'rest', 'hideMid', 'parcels', 'iso', 'vap', 'up', 'sink', 'heat', 'dP', 'dPRate', 'temp', 'labels']) if (k in st) ST[k] = st[k];
+  if (i >= 5 && !('spin' in st)) ST.spin = 1;
+  S.noRot = !!st.noRot; S.mod = 3; S.view = 'table'; S.lat = 15; S.paused = false; S.speed = st.speed || 0.7;
+  Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: false, drag: 1, real: true, cut: st.cut !== false });
+  if (i === 5) VX.dP = Math.min(VX.dP, 2200);
+  if (i < 7) OC.set(30, false); else if (OC.target !== 1) OC.set(OC.h0, true);
+  if (st.reset || i === 0 || prev.noRot !== S.noRot || prev.rest !== ST.rest) { if (ST.dPRate > 1000) VX.dP = ST.dP; M3.reset(); }
+  M3.buildIsobars(false); showModule(); markAll();
+}
+function loopDiagram(ctx, x, y, w, h) {
+  const items = ['Stronger wind', 'More evaporation', 'More heat in the cloud', 'Lower pressure'];
+  const cx = x + w / 2, cy = y + h / 2, rx = w * 0.37, ry = h * 0.36, bw = 268, bh = 54;
+  ctx.strokeStyle = '#ffd166'; ctx.lineWidth = 4; ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 6.2832); ctx.stroke();
+  items.forEach((t, k) => {
+    const a = -Math.PI / 2 + k * Math.PI / 2, px = cx + Math.cos(a) * rx, py = cy + Math.sin(a) * ry;
+    const am = a + Math.PI / 4, ax = cx + Math.cos(am) * rx, ay = cy + Math.sin(am) * ry, tx = -Math.sin(am) * rx, ty = Math.cos(am) * ry, tl = Math.hypot(tx, ty);
+    ctx.save(); ctx.translate(ax, ay); ctx.rotate(Math.atan2(ty / tl, tx / tl)); ctx.fillStyle = '#ffd166'; ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(-10, -12); ctx.lineTo(-10, 12); ctx.fill(); ctx.restore();
+    ctx.fillStyle = '#1b3558'; ctx.strokeStyle = '#5ec8ff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.roundRect(px - bw / 2, py - bh / 2, bw, bh, 12); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ffffff'; ctx.font = '600 21px system-ui, sans-serif'; ctx.textAlign = 'center'; ctx.fillText(t, px, py + 1); ctx.textAlign = 'left';
+  });
+  ctx.fillStyle = C.acc; ctx.font = '600 22px system-ui, sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('Pressure ' + (VX.pEnv - VX.dP / 100).toFixed(0) + ' hPa', cx, cy - 14);
+  ctx.fillText('Wind ' + Math.sqrt(VX.B * VX.dP / (VX.rho * Math.E)).toFixed(0) + ' m/s', cx, cy + 18); ctx.textAlign = 'left';
+}
+function storyWidgets(p) {
+  const W = [], i = ST.i, st = STORY[i], DW = p.DW, DH = p.DH, last = i === STORY.length - 1;
+  W.push({ id: 'stepno', type: 'text', x: 28, y: 94, w: 420, text: i === 0 ? 'A short story in 7 steps' : `Step ${i} of 7`, size: 25, color: C.dim });
+  W.push({ id: 'skip', type: 'button', x: DW - 330, y: 82, w: 306, h: 54, label: 'Skip to the storm  ▶▶', fs: 24, click: () => setMode('explore') });
+  W.push({ id: 'title2', type: 'text', x: 28, y: 150, w: 844, text: st.title, size: 36, weight: 700, color: '#ffffff' });
+  const extra = i === 5 ? 300 : (last ? 196 : 0), bottom = DH - 104 - extra;
+  W.push({ id: 'body', type: 'custom', draw(ctx) {
+    ctx.font = '700 36px system-ui, sans-serif'; const top = 150 + wrapText(ctx, st.title, 844).length * 47 + 14;
+    for (const fs of [30, 28, 26, 24, 22]) {
+      ctx.font = `400 ${fs}px system-ui, sans-serif`; const body = wrapText(ctx, st.text(), 844);
+      ctx.font = `600 ${fs}px system-ui, sans-serif`; const lk = wrapText(ctx, st.look, 816);
+      const lh = fs * 1.32, need = body.length * lh + 22 + lk.length * lh + 20;
+      if (need <= bottom - top || fs === 22) {
+        ctx.font = `400 ${fs}px system-ui, sans-serif`; ctx.fillStyle = C.text; body.forEach((l, k) => ctx.fillText(l, 28, top + lh * (k + 0.5)));
+        const ty = top + body.length * lh + 16;
+        ctx.fillStyle = 'rgba(255,209,102,0.1)'; ctx.beginPath(); ctx.roundRect(18, ty - 6, 864, lk.length * lh + 16, 10); ctx.fill();
+        ctx.font = `600 ${fs}px system-ui, sans-serif`; ctx.fillStyle = C.tryc; lk.forEach((l, k) => ctx.fillText(l, 34, ty + 2 + lh * (k + 0.5)));
+        break;
+      }
+    }
+    if (i === 5) loopDiagram(ctx, 40, DH - 104 - 296, DW - 80, 290);
+    if (last) {
+      const y0 = DH - 104 - 190, c = OC.maxCool();
+      ctx.font = '600 25px system-ui, sans-serif'; ctx.fillStyle = C.acc;
+      ctx.fillText(`Sea surface under the eyewall: ${OC.T0.toFixed(1)} → ${(OC.T0 - c).toFixed(1)}°C  (cooled by ${c.toFixed(1)}°C)`, 28, y0 + 92);
+      ctx.font = '400 20px system-ui, sans-serif'; ctx.fillStyle = C.dim;
+      wrapText(ctx, 'After about a day of wind mixing. This storm sits still over its cold patch; a moving storm leaves it behind as a cold wake.', 844).forEach((l, k) => ctx.fillText(l, 28, y0 + 130 + k * 26));
+    }
+  } });
+  if (last) W.push(...seg('oc', 28, DH - 104 - 190, 844, 58, [[30, 'Shallow warm layer (30 m)'], [100, 'Deep warm layer (100 m)']], OC.h0, v => { OC.set(v, true); }, 25));
+  const by = DH - 88;
+  W.push({ id: 'back', type: 'button', x: 24, y: by, w: 250, h: 64, label: '◀  Back', disabled: i === 0, click: () => i > 0 && goStory(i - 1) });
+  if (last) {
+    W.push({ id: 'deep', type: 'button', x: 290, y: by, w: 250, h: 64, label: 'Go deeper', click: () => setMode('deep') });
+    W.push({ id: 'next', type: 'button', x: 556, y: by, w: 320, h: 64, label: 'Explore the storm  ▶', on: true, click: () => setMode('explore') });
+  } else W.push({ id: 'next', type: 'button', x: 556, y: by, w: 320, h: 64, label: i === 0 ? 'Start  ▶' : 'Next  ▶', on: true, click: () => goStory(i + 1) });
+  return W;
+}
+
+/* =====================================================================
+   modes: story (one panel) / explore (the full storm) / deep (the detailed modules with plots)
+   ===================================================================== */
+function matureStorm() {
+  S.noRot = false; VX.dP = 5000;
+  Object.assign(ST, { kw: KW_FULL, rain: 1, spin: 1, rest: false, hideMid: false, parcels: true, iso: false, vap: 0, up: 0, sink: 0, heat: 0, dP: 5000, dPRate: 3000, temp: 0, labels: [] });
+  M3.wU.uKW.value = KW_FULL.slice(); M3.wU.uRainW.value = 1; M3.buildIsobars(true);
+}
+function setMode(m) {
+  S.mode = m; TR.clear();
+  guide.title = m === 'story' ? 'How a cyclone forms' : 'Guide · Going deeper';
+  guide.setHidden(m === 'explore'); controls.setHidden(m === 'story'); plot.setHidden(m === 'story' || (m === 'explore' && !S.showData));
+  if (m === 'story') { applyView(false); goStory(0); return; }
+  matureStorm();
+  if (m === 'explore') {
+    S.mod = 3; S.lat = 15; S.paused = false; S.speed = 0.5;
+    Object.assign(S.m3, { friction: true, circuit: true, forces: false, isobars: false, drag: 1, real: true, cut: false });
+    if (S.m3.ocean !== 'off') OC.set(S.m3.ocean === 'deep' ? 100 : 30, true);
+    showModule(); M3.reset(); markAll();
+  } else { S.speed = 1; goStep(0); }
+}
+function applyIsobars() {                            // what is visible, decided every frame
+  const real = S.mod === 3 && S.m3.real, story = S.mode === 'story', inside = S.view === 'inside' && S.mod === 3 && !story;
+  M3.isobars.visible = story ? ST.iso : S.m3.isobars; M3.eyewall.visible = S.m3.circuit && !real;
   M3.slab.visible = M3.slabLab.visible = !real;
   M3.clouds.visible = M3.rain.visible = real;
   ENV.grid.visible = !real;
+  M3.pts.visible = M3.trailLines.visible = !story || ST.parcels;
+  SG.visible = story;
+  const oc = S.mod === 3 && !inside && (story || (S.mode === 'explore' && S.m3.ocean !== 'off'));
+  OC.group.visible = oc; pedestal.visible = !inside && !oc;
+  const wantGeo = oc ? discCut : discFull; if (disc.geometry !== wantGeo) disc.geometry = wantGeo;
+  const du = disc.material.uniforms, tt = oc ? (story ? ST.temp : 0.5) : 0;
+  du.uTemp.value += (tt - du.uTemp.value) * 0.08; du.uCool.value = OC.maxCool();
 }
 
 /* =====================================================================
    INPUT: controllers, mouse, thumbsticks
    ===================================================================== */
 const rc = new THREE.Raycaster();
-const meshes = () => panels.map(p => p.mesh);
+const meshes = () => panels.filter(p => !p.hidden).map(p => p.mesh);
 const ptrs = {};
 function mkPtr(id) { return ptrs[id] = { id, ray: new THREE.Ray(), ok: false, cap: null, hoverPanel: null }; }
 ['L', 'R', 'M'].forEach(mkPtr);
@@ -1308,7 +1717,8 @@ function planeUV(panel, ray) {
 }
 function pointerDown(ptr) {
   if (!ptr.ok) return false;
-  const h = intersect(ptr); if (!h) return false;
+  const h = intersect(ptr);
+  if (!h) { if (ptr.id !== 'M' && tracerOK()) { const q = seaPoint(ptr.ray); if (q) { TR.release(q.xm, q.ym); return true; } } return false; }
   const p = h.panel, [px, py] = p.uvToPx(h.uv), w = p.hitWidget(px, py);
   if (!w) return true;
   if (w.id === 'title') { ptr.cap = { panel: p, move: true, dist: h.dist, off: p.obj.position.clone().sub(h.point) }; return true; }
@@ -1340,6 +1750,11 @@ window.addEventListener('mousedown', e => {
 }, true);
 window.addEventListener('mousemove', e => { if (sceneEl.canvas) updMouse(e); }, true);
 window.addEventListener('mouseup', () => pointerUp(ptrs.M), true);
+window.addEventListener('dblclick', e => {
+  if (!sceneEl.canvas || e.target !== sceneEl.canvas || !tracerOK()) return;
+  updMouse(e); mouseRay(); if (intersect(ptrs.M)) return;
+  const q = seaPoint(ptrs.M.ray); if (q) TR.release(q.xm, q.ym);
+}, true);
 sceneEl.addEventListener('enter-vr', () => { document.getElementById('hint').style.display = 'none'; mouse.inside = false; try { sceneEl.renderer.xr.setFoveation(1); } catch (e) {} });
 sceneEl.addEventListener('exit-vr', () => { document.getElementById('hint').style.display = ''; });
 
@@ -1365,6 +1780,11 @@ AFRAME.registerComponent('cyclone-app', {
       if (h) { const w = h.panel.hitWidget(...h.panel.uvToPx(h.uv)); if (w) hov.set(h.panel, w.id); }
     }
     for (const p of panels) { const want = hov.get(p) || null; if (p.hover !== want) { p.hover = want; p.dirty = true; } }
+    TR.cursor.visible = false;
+    if (tracerOK()) for (const id of ['R', 'L', 'M']) {
+      const ptr = ptrs[id]; if (!ptr.ok || ptr.cap || intersect(ptr)) continue;
+      const q = seaPoint(ptr.ray); if (q) { TR.cursor.position.set(q.lx, 0.004, q.lz); TR.cursor.visible = true; break; }
+    }
     // locomotion
     if (sceneEl.is('vr-mode')) {
       const [sx, sy] = stick.L;
@@ -1379,8 +1799,9 @@ AFRAME.registerComponent('cyclone-app', {
       if (Math.abs(rx) < 0.3) snapArmed = true;
     }
     // simulation
+    if (S.mode === 'story') SV.update(dt, ts);
     if (S.mod === 1) M1.update(dt, ts); else if (S.mod === 2) M2.update(dt, ts); else M3.update(dt, ts);
-    applyIsobars();
+    applyIsobars(); OC.update(dt);
     ENV.day += ((S.mod === 3 && S.m3.real ? 1 : 0) - ENV.day) * Math.min(1, dt * 3);
     ENV.skyMat.uniforms.uDay.value = ENV.day; disc.material.uniforms.uReal.value = S.mod === 3 ? ENV.day : 0;
     ENV.floor.material.color.copy(ENV.floorNight).lerp(ENV.floorDay, ENV.day);
@@ -1388,14 +1809,14 @@ AFRAME.registerComponent('cyclone-app', {
     fpsN++; fpsT += dt; if (fpsT > 1) { fpsTxt = (fpsN / fpsT).toFixed(0) + ' fps'; fpsN = 0; fpsT = 0; }
     plotT -= dt;
     if (plotT <= 0) { plotT = 0.14; plot.dirty = true; }
-    for (const p of panels) if (p.dirty) p.redraw();
+    for (const p of panels) if (p.dirty && !p.hidden) p.redraw();
     plotDirty = false;
   }
 });
 sceneEl.setAttribute('cyclone-app', '');
-window.APP = { S, M1, M2, M3, TH, VX, ENV, goStep, panels, markAll, resetModule, pointerDown, ptrs };
+window.APP = { S, ST, M1, M2, M3, TH, VX, ENV, OC, TR, SV, goStep, goStory, setMode, panels, markAll, resetModule, pointerDown, ptrs, putUserAt, applyView };
 M1.reset(); M2.reset();
-goStep(0);
+setMode('story');
 }
 if (sceneEl.hasLoaded) start(); else sceneEl.addEventListener('loaded', start);
 })();
